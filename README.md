@@ -393,7 +393,8 @@ your own request:
 ```java
 DatalatheClient scoped = client.withCorrelationId(MDC.get("CorrelationId"));
 scoped.createChipAsync(source, chipId, tags);
-resolver.withCorrelationId(MDC.get("CorrelationId")).resolve(queries);
+resolver.withCorrelationId(MDC.get("CorrelationId"))
+    .resolveForTables(tables, partitionValues, "tenant", "42", factory);
 ```
 
 `withCorrelationId` returns a lightweight copy that shares the connection pool,
