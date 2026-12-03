@@ -401,7 +401,7 @@ so create one per request. Read the ID on the thread that has it (your MDC is
 empty on executor threads) and pass the copy along. Valid IDs match
 `[A-Za-z0-9._:-]{1,128}`; a null, blank or invalid ID leaves requests untagged
 and never throws. `IngestJob.getCorrelationId()` and chip metadata return the
-stored ID.
+stored ID, and the five-argument `searchChips` filters chips by it.
 
 A failed ingest job isn't always finished. `IngestJob.getResumable()` is true
 while an engine can still continue the job, and `getHandedBack()` is true for a

@@ -54,6 +54,19 @@ class CorrelationIdTest {
     }
 
     @Test
+    void searchChipsSendsCorrelationIdFilter() throws Exception {
+        DatalatheClient base = new DatalatheClient(baseUrl());
+
+        enqueueEmptySearch();
+        base.searchChips("t", null, null, null, "page-1");
+        enqueueEmptySearch();
+        base.searchChips("t", null, null, null);
+
+        assertEquals("/lathe/chips/search?table_name=t&correlation_id=page-1", server.takeRequest().getPath());
+        assertEquals("/lathe/chips/search?table_name=t", server.takeRequest().getPath());
+    }
+
+    @Test
     void copySharesConnectionPool() {
         DatalatheClient base = new DatalatheClient(baseUrl());
         DatalatheClient scoped = base.withCorrelationId("nc-1");

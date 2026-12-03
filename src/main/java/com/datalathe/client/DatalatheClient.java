@@ -967,6 +967,23 @@ public class DatalatheClient {
      */
     public SearchChipsResponse searchChips(String tableName, String partitionValue,
             String tagKey, String tagValue) throws IOException {
+        return searchChips(tableName, partitionValue, tagKey, tagValue, null);
+    }
+
+    /**
+     * Searches for chips by table name, partition value, tag, and/or the
+     * correlation ID of the request that created them.
+     *
+     * @param tableName      Optional table name filter
+     * @param partitionValue Optional partition value filter
+     * @param tagKey         Tag key to filter by (requires tagValue)
+     * @param tagValue       Tag value to filter by (requires tagKey)
+     * @param correlationId  Optional correlation ID filter; see {@link #withCorrelationId}
+     * @return The search response containing matched chips, metadata, and tags
+     * @throws IOException if the API call fails
+     */
+    public SearchChipsResponse searchChips(String tableName, String partitionValue,
+            String tagKey, String tagValue, String correlationId) throws IOException {
         String tag = (tagKey != null && tagValue != null) ? tagKey + ":" + tagValue : null;
 
         StringBuilder url = new StringBuilder(baseUrl).append("/lathe/chips/search");
@@ -979,6 +996,9 @@ public class DatalatheClient {
         }
         if (tag != null) {
             params.add("tag=" + URLEncoder.encode(tag, StandardCharsets.UTF_8));
+        }
+        if (correlationId != null) {
+            params.add("correlation_id=" + URLEncoder.encode(correlationId, StandardCharsets.UTF_8));
         }
         if (!params.isEmpty()) {
             url.append("?").append(String.join("&", params));
