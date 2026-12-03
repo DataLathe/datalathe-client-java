@@ -778,14 +778,18 @@ public class DatalatheClient {
     }
 
     /**
-     * Polls an asynchronous ingest job until it reaches a terminal state.
+     * Polls an asynchronous ingest job until it reaches a terminal state. A
+     * failed job that an engine can still continue ({@link IngestJob#getResumable})
+     * isn't terminal: the wait goes on until the job succeeds, fails for good,
+     * or the timeout elapses.
      *
      * @param jobId        The job ID returned by {@link #createChipAsync}
      * @param pollInterval How long to wait between status checks
      * @param timeout      Maximum total time to wait
      * @return The final job record when the job succeeds
-     * @throws IngestFailedException if the job ends {@code failed} or
-     *                               {@code cancelled}; carries the job's error
+     * @throws IngestFailedException if the job ends {@code failed} with no
+     *                               resume possible, or {@code cancelled};
+     *                               carries the job's error
      * @throws IOException           if polling fails or the timeout elapses
      * @throws InterruptedException  if the polling thread is interrupted
      */
@@ -798,7 +802,8 @@ public class DatalatheClient {
             if (status == IngestJobStatus.SUCCEEDED) {
                 return job;
             }
-            if (status != null && status.isTerminal()) {
+            boolean resumable = status == IngestJobStatus.FAILED && Boolean.TRUE.equals(job.getResumable());
+            if (status != null && status.isTerminal() && !resumable) {
                 throw new IngestFailedException(jobId, status, job.getError());
             }
             if (System.nanoTime() >= deadline) {
