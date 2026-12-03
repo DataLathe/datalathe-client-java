@@ -778,14 +778,18 @@ public class DatalatheClient {
     }
 
     /**
-     * Polls an asynchronous ingest job until it reaches a terminal state.
+     * Polls an asynchronous ingest job until it reaches a terminal state. A
+     * failed job that an engine can still continue ({@link IngestJob#getResumable})
+     * isn't terminal: the wait goes on until the job succeeds, fails for good,
+     * or the timeout elapses.
      *
      * @param jobId        The job ID returned by {@link #createChipAsync}
      * @param pollInterval How long to wait between status checks
      * @param timeout      Maximum total time to wait
      * @return The final job record when the job succeeds
-     * @throws IngestFailedException if the job ends {@code failed} or
-     *                               {@code cancelled}; carries the job's error
+     * @throws IngestFailedException if the job ends {@code failed} with no
+     *                               resume possible, or {@code cancelled};
+     *                               carries the job's error
      * @throws IOException           if polling fails or the timeout elapses
      * @throws InterruptedException  if the polling thread is interrupted
      */
@@ -798,7 +802,8 @@ public class DatalatheClient {
             if (status == IngestJobStatus.SUCCEEDED) {
                 return job;
             }
-            if (status != null && status.isTerminal()) {
+            boolean resumable = status == IngestJobStatus.FAILED && Boolean.TRUE.equals(job.getResumable());
+            if (status != null && status.isTerminal() && !resumable) {
                 throw new IngestFailedException(jobId, status, job.getError());
             }
             if (System.nanoTime() >= deadline) {
@@ -967,6 +972,23 @@ public class DatalatheClient {
      */
     public SearchChipsResponse searchChips(String tableName, String partitionValue,
             String tagKey, String tagValue) throws IOException {
+        return searchChips(tableName, partitionValue, tagKey, tagValue, null);
+    }
+
+    /**
+     * Searches for chips by table name, partition value, tag, and/or the
+     * correlation ID of the request that created them.
+     *
+     * @param tableName      Optional table name filter
+     * @param partitionValue Optional partition value filter
+     * @param tagKey         Tag key to filter by (requires tagValue)
+     * @param tagValue       Tag value to filter by (requires tagKey)
+     * @param correlationId  Optional correlation ID filter; see {@link #withCorrelationId}
+     * @return The search response containing matched chips, metadata, and tags
+     * @throws IOException if the API call fails
+     */
+    public SearchChipsResponse searchChips(String tableName, String partitionValue,
+            String tagKey, String tagValue, String correlationId) throws IOException {
         String tag = (tagKey != null && tagValue != null) ? tagKey + ":" + tagValue : null;
 
         StringBuilder url = new StringBuilder(baseUrl).append("/lathe/chips/search");
@@ -979,6 +1001,9 @@ public class DatalatheClient {
         }
         if (tag != null) {
             params.add("tag=" + URLEncoder.encode(tag, StandardCharsets.UTF_8));
+        }
+        if (correlationId != null) {
+            params.add("correlation_id=" + URLEncoder.encode(correlationId, StandardCharsets.UTF_8));
         }
         if (!params.isEmpty()) {
             url.append("?").append(String.join("&", params));

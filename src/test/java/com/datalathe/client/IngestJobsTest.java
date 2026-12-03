@@ -132,6 +132,32 @@ class IngestJobsTest {
     }
 
     @Test
+    void getIngestJobParsesRecoveryFields() throws Exception {
+        enqueueJson(200, "{\"job_id\":\"job-1\",\"chip_id\":\"chip-1\",\"status\":\"failed\","
+                + "\"error\":\"engine heartbeat lost\",\"error_code\":\"HEARTBEAT_LOST\","
+                + "\"resumable\":true,\"resume_attempts\":2,\"handed_back\":false}");
+
+        IngestJob job = client.getIngestJob("job-1");
+
+        assertEquals("HEARTBEAT_LOST", job.getErrorCode());
+        assertEquals(Boolean.TRUE, job.getResumable());
+        assertEquals(Integer.valueOf(2), job.getResumeAttempts());
+        assertEquals(Boolean.FALSE, job.getHandedBack());
+    }
+
+    @Test
+    void recoveryFieldsAreNullWhenTheEngineSendsNone() throws Exception {
+        enqueueJson(200, jobBody("failed", "boom"));
+
+        IngestJob job = client.getIngestJob("job-1");
+
+        assertNull(job.getErrorCode());
+        assertNull(job.getResumable());
+        assertNull(job.getResumeAttempts());
+        assertNull(job.getHandedBack());
+    }
+
+    @Test
     void listIngestJobsSendsStatusFilter() throws Exception {
         enqueueJson(200, "[" + jobBody("failed", "boom") + "]");
 
@@ -197,6 +223,46 @@ class IngestJobsTest {
         assertEquals(IngestJobStatus.FAILED, e.getStatus());
         assertEquals("source connection lost", e.getJobError());
         assertTrue(e.getMessage().contains("source connection lost"));
+    }
+
+    private static String resumableFailure(boolean resumable) {
+        return "{\"job_id\":\"job-1\",\"chip_id\":\"chip-1\",\"status\":\"failed\","
+                + "\"error\":\"engine heartbeat lost\",\"error_code\":\"HEARTBEAT_LOST\","
+                + "\"resumable\":" + resumable + "}";
+    }
+
+    @Test
+    void waitForIngestKeepsWaitingOnAFailedJobThatCanResume() throws Exception {
+        enqueueJson(200, resumableFailure(true));
+        enqueueJson(200, jobBody("running", null));
+        enqueueJson(200, jobBody("succeeded", null));
+
+        IngestJob job = client.waitForIngest("job-1", Duration.ofMillis(10), Duration.ofSeconds(5));
+
+        assertEquals(IngestJobStatus.SUCCEEDED, job.getStatus());
+        assertEquals(3, server.getRequestCount());
+    }
+
+    @Test
+    void waitForIngestThrowsOnceAResumableJobCanNoLongerResume() {
+        enqueueJson(200, resumableFailure(true));
+        enqueueJson(200, resumableFailure(false));
+
+        IngestFailedException e = assertThrows(IngestFailedException.class,
+                () -> client.waitForIngest("job-1", Duration.ofMillis(10), Duration.ofSeconds(5)));
+
+        assertEquals("engine heartbeat lost", e.getJobError());
+        assertEquals(2, server.getRequestCount());
+    }
+
+    @Test
+    void waitForIngestTimesOutOnAResumableJobNoEngineTakes() {
+        enqueueJson(200, resumableFailure(true));
+
+        IOException e = assertThrows(IOException.class,
+                () -> client.waitForIngest("job-1", Duration.ofMillis(10), Duration.ZERO));
+
+        assertTrue(e.getMessage().contains("Timed out waiting for ingest job job-1"));
     }
 
     @Test
