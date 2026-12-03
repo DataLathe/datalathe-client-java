@@ -42,4 +42,31 @@ public class IngestJob {
 
     @JsonProperty("correlation_id")
     private String correlationId;
+
+    /**
+     * Why a failed job failed, for example {@code SHUTDOWN_BEFORE_START},
+     * {@code SHUTDOWN_BEFORE_FINISH}, {@code HEARTBEAT_LOST},
+     * {@code RECLAIM_TIMEOUT} or {@code REQUEST_UNREADABLE}. Null when the
+     * engine recorded none.
+     */
+    @JsonProperty("error_code")
+    private String errorCode;
+
+    /**
+     * True when a failed job has committed work that an engine can continue.
+     * Such a job returns to {@code running} when an engine claims it.
+     */
+    @JsonProperty("resumable")
+    private Boolean resumable;
+
+    /** How many automatic resumes the job has used. */
+    @JsonProperty("resume_attempts")
+    private Integer resumeAttempts;
+
+    /**
+     * True when the engine that held the job gave it up at shutdown or lost
+     * its heartbeat, and another engine has yet to take it.
+     */
+    @JsonProperty("handed_back")
+    private Boolean handedBack;
 }

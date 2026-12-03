@@ -132,6 +132,32 @@ class IngestJobsTest {
     }
 
     @Test
+    void getIngestJobParsesRecoveryFields() throws Exception {
+        enqueueJson(200, "{\"job_id\":\"job-1\",\"chip_id\":\"chip-1\",\"status\":\"failed\","
+                + "\"error\":\"engine heartbeat lost\",\"error_code\":\"HEARTBEAT_LOST\","
+                + "\"resumable\":true,\"resume_attempts\":2,\"handed_back\":false}");
+
+        IngestJob job = client.getIngestJob("job-1");
+
+        assertEquals("HEARTBEAT_LOST", job.getErrorCode());
+        assertEquals(Boolean.TRUE, job.getResumable());
+        assertEquals(Integer.valueOf(2), job.getResumeAttempts());
+        assertEquals(Boolean.FALSE, job.getHandedBack());
+    }
+
+    @Test
+    void recoveryFieldsAreNullWhenTheEngineSendsNone() throws Exception {
+        enqueueJson(200, jobBody("failed", "boom"));
+
+        IngestJob job = client.getIngestJob("job-1");
+
+        assertNull(job.getErrorCode());
+        assertNull(job.getResumable());
+        assertNull(job.getResumeAttempts());
+        assertNull(job.getHandedBack());
+    }
+
+    @Test
     void listIngestJobsSendsStatusFilter() throws Exception {
         enqueueJson(200, "[" + jobBody("failed", "boom") + "]");
 

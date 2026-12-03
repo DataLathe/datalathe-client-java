@@ -403,6 +403,12 @@ empty on executor threads) and pass the copy along. Valid IDs match
 and never throws. `IngestJob.getCorrelationId()` and chip metadata return the
 stored ID.
 
+A failed ingest job isn't always finished. `IngestJob.getResumable()` is true
+while an engine can still continue the job, and `getHandedBack()` is true for a
+job that waits for another engine to take it. `getErrorCode()` says why a job
+failed, and `getResumeAttempts()` counts its automatic resumes. All four are
+null on an engine that doesn't send them.
+
 `ChipResolver.withCorrelationId` returns a view on the same resolver: it
 shares the executor, the in-flight creates, the in-flight chip searches and
 the empty-source cache, so concurrent requests still stage each chip once. Don't build a second
