@@ -46,8 +46,8 @@ public class IngestJob {
     /**
      * Why a failed job failed, for example {@code SHUTDOWN_BEFORE_START},
      * {@code SHUTDOWN_BEFORE_FINISH}, {@code HEARTBEAT_LOST},
-     * {@code RECLAIM_TIMEOUT} or {@code REQUEST_UNREADABLE}. Null when the
-     * engine recorded none.
+     * {@code RECLAIM_TIMEOUT}, {@code REQUEST_UNREADABLE} or
+     * {@code CHIP_BUILD_IN_PROGRESS}. Null when the engine recorded none.
      */
     @JsonProperty("error_code")
     private String errorCode;
@@ -59,7 +59,7 @@ public class IngestJob {
     @JsonProperty("resumable")
     private Boolean resumable;
 
-    /** How many automatic resumes the job has used. */
+    /** Automatic resumes since the job last committed a chunk. */
     @JsonProperty("resume_attempts")
     private Integer resumeAttempts;
 
