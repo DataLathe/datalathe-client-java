@@ -115,6 +115,12 @@ final class ScriptedEngine extends Dispatcher {
         return reply;
     }
 
+    /** Makes creates for the key fail the way an engine reports a source with no rows. */
+    void emptySource(String key) {
+        createReplies.put(key, new Reply(400,
+                "{\"error_code\":\"EMPTY_SOURCE\",\"message\":\"source returned no rows\"}", false));
+    }
+
     /** Queues a held reply to the next delete of the chip; unscripted deletes succeed at once. */
     Reply heldDelete(String chipId) {
         return delete(chipId, new Reply(204, null, true));

@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
@@ -74,7 +75,7 @@ import java.util.regex.Pattern;
  *
  * <h3>Statistics</h3>
  * <p>{@link ResolvedChips#stats()} reports what each resolve call did: chips
- * found, created, awaited and evicted, and the time spent on the search, on
+ * found, created, awaited, evicted and returned stale, and the time spent on the search, on
  * creates and on waiting for creates and evictions that other calls
  * started.</p>
  *
@@ -82,22 +83,24 @@ import java.util.regex.Pattern;
  * <p>Chips are snapshots of their source; by default the resolver serves a found
  * chip forever. A factory can opt a table into staleness tracking by returning
  * expected tag entries from {@link ChipFactory#freshnessTags}. The resolver stamps
- * those tags atomically when it creates the table's chips and, on every resolve,
- * deletes any matched chip whose tags are missing an entry or hold a different
- * value, then creates the replacement in the same pass — callers never see the
- * eviction. Semantics, convergence guarantee, and caveats (other writers'
- * untagged chips, partitioned-table mass re-stage, at-least-once eviction under
- * concurrent resolvers) are documented on {@link ChipFactory#freshnessTags}.</p>
+ * those tags atomically when it creates the table's chips. On every resolve, a
+ * matched chip whose tags are missing an entry or hold a different value is
+ * stale: the resolver starts the create of its replacement, or joins the one
+ * in flight, and deletes the stale chip after that create succeeds. A failed
+ * create leaves the stale chip in place. A stale chip that the search lists
+ * next to a fresh one is deleted when a resolve sees it. Semantics and caveats
+ * are documented on {@link ChipFactory#freshnessTags}.</p>
+ *
+ * <p>A resolve waits for the replacement by default.
+ * {@link ChipFactory#staleWaitMillis} lets a table return its stale chip when
+ * the replacement isn't ready in time.</p>
  *
  * <p>This resolver and its {@link #withCorrelationId} and {@link #withSeries}
- * views run one eviction per chip at a time. A resolve that finds a chip
- * stale while another resolve is evicting it waits for that eviction and uses
- * its outcome, so the resolver sends one delete for the chip and no resolve
- * returns a chip that the resolver has evicted or is evicting. When a delete
- * fails with anything other than a 404, the resolver looks the chip up, and
- * looks again after delays that total 750 ms: a chip that is gone is
- * replaced, and a chip that the last lookup still lists or can't check
- * stays in use for the resolve.</p>
+ * views run one delete per chip at a time, and no resolve returns a chip that
+ * the resolver has deleted or is deleting. When a delete fails with anything
+ * other than a 404, the resolver looks the chip up, and looks again after
+ * delays that total 750 ms. A chip that the last lookup still lists or can't
+ * check stays next to its replacement, and a later resolve deletes it.</p>
  */
 public class ChipResolver {
 
@@ -348,6 +351,9 @@ public class ChipResolver {
                 }
             }
 
+            Map<String, List<SearchChipsResponse.ChipRecord>> staleByKey = new LinkedHashMap<>();
+            Set<String> freshKeys = new HashSet<>();
+
             if (existing.getChips() != null) {
                 for (var chip : existing.getChips()) {
                     String table = chip.getTableName();
@@ -356,21 +362,24 @@ public class ChipResolver {
                     if (unpartitionedTables.contains(table)
                             && chipId.equals(chip.getSubChipId())) {
                         String key = keyPrefix + table + "|" + null;
-                        if (!usable(walk, chip, key, freshnessByKey.get(table + "|" + null))) {
-                            continue;
-                        }
-                        if (existingUnpartitionedTables.add(table)) {
+                        State state = state(walk, chip, freshnessByKey.get(table + "|" + null));
+                        if (state == State.STALE) {
+                            staleByKey.computeIfAbsent(key, k -> new ArrayList<>()).add(chip);
+                        } else if (state == State.FRESH && existingUnpartitionedTables.add(table)) {
+                            freshKeys.add(key);
                             existingUnpartitionedIds.add(chipId);
                             noteSighting(tag, key);
                         }
                     } else if (partitionedTables.contains(table)
                             && pvSet.contains(chip.getPartitionValue())) {
                         String key = keyPrefix + table + "|" + chip.getPartitionValue();
-                        if (!usable(walk, chip, key,
-                                freshnessByKey.get(table + "|" + chip.getPartitionValue()))) {
-                            continue;
-                        }
-                        if (existingPartitionedKeys.add(table + "|" + chip.getPartitionValue())) {
+                        State state = state(walk, chip,
+                                freshnessByKey.get(table + "|" + chip.getPartitionValue()));
+                        if (state == State.STALE) {
+                            staleByKey.computeIfAbsent(key, k -> new ArrayList<>()).add(chip);
+                        } else if (state == State.FRESH
+                                && existingPartitionedKeys.add(table + "|" + chip.getPartitionValue())) {
+                            freshKeys.add(key);
                             existingPartitionedIds.add(chipId);
                             noteSighting(tag, key);
                         }
@@ -378,21 +387,51 @@ public class ChipResolver {
                 }
             }
 
+            // A stale chip goes once every wanted key that it serves has a
+            // fresh chip: one already listed, or the replacement created below
+            Map<String, Replaced> replacedByChip = new LinkedHashMap<>();
+            Map<String, List<Replaced>> replacedByKey = new HashMap<>();
+            for (var entry : staleByKey.entrySet()) {
+                String key = entry.getKey();
+                boolean hasFresh = freshKeys.contains(key);
+                for (var chip : entry.getValue()) {
+                    Replaced replaced = replacedByChip.computeIfAbsent(chip.getChipId(),
+                            id -> new Replaced(chip, key));
+                    if (!hasFresh) {
+                        replaced.remaining.incrementAndGet();
+                        replacedByKey.computeIfAbsent(key, k -> new ArrayList<>()).add(replaced);
+                        walk.staleIds.add(chip.getChipId());
+                    }
+                }
+            }
+
             // Create missing chips in parallel with dedup gate
             for (String table : unpartitionedTables) {
                 if (!existingUnpartitionedTables.contains(table)) {
-                    unpartitionedPending.add(getOrCreate(walk, table, null, tagKey, tagValue, factory,
+                    String key = keyPrefix + table + "|" + null;
+                    Pending p = getOrCreate(walk, table, null, tagKey, tagValue, factory,
                             freshnessByKey.get(table + "|" + null),
-                            additionalByKey.get(table + "|" + null)));
+                            additionalByKey.get(table + "|" + null));
+                    unpartitionedPending.add(withStale(p, key, null, table, factory,
+                            staleByKey, replacedByKey));
                 }
             }
             for (String pv : pvSet) {
                 for (String table : partitionedTables) {
                     if (!existingPartitionedKeys.contains(table + "|" + pv)) {
-                        partitionedPending.add(getOrCreate(walk, table, pv, tagKey, tagValue, factory,
+                        String key = keyPrefix + table + "|" + pv;
+                        Pending p = getOrCreate(walk, table, pv, tagKey, tagValue, factory,
                                 freshnessByKey.get(table + "|" + pv),
-                                additionalByKey.get(table + "|" + pv)));
+                                additionalByKey.get(table + "|" + pv));
+                        partitionedPending.add(withStale(p, key, pv, table, factory,
+                                staleByKey, replacedByKey));
                     }
+                }
+            }
+
+            for (Replaced replaced : replacedByChip.values()) {
+                if (replaced.remaining.get() == 0 && replaced.claim()) {
+                    evict(walk, replaced.chip, replaced.key);
                 }
             }
         } finally {
@@ -410,30 +449,47 @@ public class ChipResolver {
         }
         if (pending.isEmpty()) {
             return new ResolvedChips(existingUnpartitionedIds, existingPartitionedIds,
-                    new ResolveStats(found, 0, 0, walk.evicted, ticket.shared, millis(searchNanos), 0,
+                    new ResolveStats(found, 0, 0, walk.evicted, 0, ticket.shared, millis(searchNanos), 0,
                             millis(walk.evictionWaitNanos), millis(System.nanoTime() - startNanos)));
         }
 
         long waitStart = System.nanoTime();
         CompletableFuture<Long> awaitedDone = CompletableFuture
-                .allOf(pending.stream().filter(p -> !p.started)
+                .allOf(pending.stream().filter(p -> !p.started && p.staleChipId == null)
                         .map(p -> p.creation.future).toArray(CompletableFuture[]::new))
                 .handle((v, ex) -> System.nanoTime());
-        CompletableFuture.allOf(pending.stream()
+        CompletableFuture.allOf(pending.stream().filter(p -> p.staleChipId == null)
                 .map(p -> p.creation.future).toArray(CompletableFuture[]::new)).join();
 
         // Collect results
         int created = 0;
         int awaited = 0;
+        int stale = 0;
+        int evicted = walk.evicted;
         long createNanos = 0;
+        long staleWaitNanos = 0;
         List<String> unpartitionedIds = new ArrayList<>(existingUnpartitionedIds);
         List<String> partitionedIds = new ArrayList<>(existingPartitionedIds);
         for (Pending p : pending) {
-            String id = p.creation.future.join();
-            if (p.started) {
+            String id;
+            if (p.staleChipId == null) {
+                id = p.creation.future.join();
+            } else {
+                long staleWaitStart = System.nanoTime();
+                id = replacementWithin(p, waitStart);
+                if (!p.started) {
+                    staleWaitNanos += System.nanoTime() - staleWaitStart;
+                }
+            }
+            if (p.started && p.creation.future.isDone()) {
                 createNanos += p.creation.nanos;
+                evicted += p.creation.evicted;
             }
             if (id == null) {
+                if (p.staleChipId != null && !p.creation.replacedByNothing()) {
+                    stale++;
+                    (p.partitioned ? partitionedIds : unpartitionedIds).add(p.staleChipId);
+                }
                 continue;
             }
             if (p.started) {
@@ -443,12 +499,68 @@ public class ChipResolver {
             }
             (p.partitioned ? partitionedIds : unpartitionedIds).add(id);
         }
-        long waitNanos = walk.evictionWaitNanos
+        long waitNanos = walk.evictionWaitNanos + staleWaitNanos
                 + (awaited == 0 ? 0 : Math.max(0, awaitedDone.join() - waitStart));
 
         return new ResolvedChips(unpartitionedIds, partitionedIds,
-                new ResolveStats(found, created, awaited, walk.evicted, ticket.shared, millis(searchNanos),
+                new ResolveStats(found, created, awaited, evicted, stale, ticket.shared, millis(searchNanos),
                         millis(createNanos), millis(waitNanos), millis(System.nanoTime() - startNanos)));
+    }
+
+    /**
+     * Attaches the stale chip that the create replaces. A create that already
+     * succeeded counts as the replacement at once, and so does an empty
+     * source that is still remembered: its replacement is no chip.
+     */
+    private Pending withStale(Pending pending, String key, String partitionValue, String table,
+                              ChipFactory factory,
+                              Map<String, List<SearchChipsResponse.ChipRecord>> staleByKey,
+                              Map<String, List<Replaced>> replacedByKey) {
+        List<Replaced> replaced = replacedByKey.getOrDefault(key, List.of());
+        if (pending == null) {
+            for (Replaced r : replaced) {
+                r.remaining.decrementAndGet();
+            }
+            return null;
+        }
+        for (Replaced r : replaced) {
+            if (pending.creation.replaces(r) == Creation.Outcome.SUCCEEDED) {
+                r.remaining.decrementAndGet();
+            }
+        }
+        List<SearchChipsResponse.ChipRecord> stale = staleByKey.get(key);
+        if (stale != null && !replaced.isEmpty()) {
+            long waitMillis = factory.staleWaitMillis(table, partitionValue);
+            if (waitMillis >= 0) {
+                pending.staleChipId = stale.get(0).getChipId();
+                pending.staleWaitMillis = waitMillis;
+            }
+        }
+        return pending;
+    }
+
+    /**
+     * Returns the replacement when its create finishes within the stale wait
+     * of the pending chip, and null when the stale chip should be used: the
+     * create is still running, failed or returned no chip. A create that has
+     * succeeded is deleting the stale chip, so the wait runs on until it
+     * returns the replacement.
+     */
+    private static String replacementWithin(Pending p, long waitStartNanos) {
+        long leftNanos = TimeUnit.MILLISECONDS.toNanos(p.staleWaitMillis)
+                - (System.nanoTime() - waitStartNanos);
+        try {
+            try {
+                return p.creation.future.get(Math.max(0, leftNanos), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                return p.creation.succeededAndDeleting() ? p.creation.future.get() : null;
+            }
+        } catch (ExecutionException | CancellationException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
     }
 
     private static long millis(long nanos) {
@@ -578,6 +690,7 @@ public class ChipResolver {
                 c.future = CompletableFuture
                         .supplyAsync(() -> {
                             long createStart = System.nanoTime();
+                            boolean replaced = false;
                             try {
                                 ChipSource source;
                                 try {
@@ -590,25 +703,30 @@ public class ChipResolver {
                                     String id = series == null
                                             ? client.createChip(source, null, tags)
                                             : client.createChip(source, null, tags, series);
+                                    c.nanos = System.nanoTime() - createStart;
                                     emptySince.remove(key);
                                     if (id != null) {
                                         c.completedSequence = searches.changed(tag);
                                     }
+                                    replaced = id != null;
                                     return id;
                                 } catch (IOException e) {
-                                    handleCreateFailure(key, table, partitionValue, e);
+                                    replaced = handleCreateFailure(key, table, partitionValue, e);
                                     return null;
                                 } catch (RuntimeException e) {
                                     throw contextualize("createChip", table, partitionValue, e);
                                 }
                             } finally {
-                                c.nanos = System.nanoTime() - createStart;
+                                if (c.nanos == 0) {
+                                    c.nanos = System.nanoTime() - createStart;
+                                }
+                                evictReplaced(tag, c, replaced);
                             }
                         }, executor)
                         .orTimeout(timeoutMinutes, TimeUnit.MINUTES);
                 return c;
             });
-        } while (!started.get() && discardIfEvicted(walk, key, creation));
+        } while (!started.get() && discardIfGoneOrStale(walk, key, creation));
         Creation result = creation;
         if (started.get()) {
             result.future.whenComplete((id, ex) -> {
@@ -618,43 +736,51 @@ public class ChipResolver {
         return new Pending(result, started.get(), partitionValue != null);
     }
 
-    private boolean discardIfEvicted(Walk walk, String key, Creation creation) {
+    /**
+     * Deletes the stale chips that the finished create replaces. A chip
+     * listed for several partitions goes with the last of its replacements.
+     */
+    private void evictReplaced(String tag, Creation creation, boolean succeeded) {
+        Set<String> seen = new HashSet<>();
+        for (Replaced replaced : creation.close(succeeded)) {
+            if (succeeded && replaced.remaining.decrementAndGet() == 0
+                    && seen.add(replaced.chip.getChipId()) && replaced.claim()
+                    && evictNow(tag, replaced.key, replaced.chip)) {
+                creation.evicted++;
+            }
+        }
+    }
+
+    private boolean discardIfGoneOrStale(Walk walk, String key, Creation creation) {
         String chipId = creation.succeeded() ? creation.future.getNow(null) : null;
         if (chipId == null) {
             return false;
         }
         CompletableFuture<Boolean> running = evictions.get(chipId);
-        boolean gone = running != null
+        boolean gone = walk.staleIds.contains(chipId)
+                || (running != null
                 ? awaitEviction(walk, running)
-                : searches.evictedSince(walk.tag, walk.search, chipId);
+                : searches.evictedSince(walk.tag, walk.search, chipId));
         if (gone) {
             inflight.remove(key, creation);
         }
         return gone;
     }
 
-    private boolean usable(Walk walk, SearchChipsResponse.ChipRecord chip, String key,
-                           Map<String, String> expected) {
+    private enum State { FRESH, STALE, GONE }
+
+    private State state(Walk walk, SearchChipsResponse.ChipRecord chip, Map<String, String> expected) {
         String chipId = chip.getChipId();
         if (walk.gone.contains(chipId)) {
-            return false;
-        }
-        if (walk.kept.contains(chipId)) {
-            return true;
+            return State.GONE;
         }
         CompletableFuture<Boolean> running = evictions.get(chipId);
-        boolean gone;
-        if (running != null) {
-            gone = awaitEviction(walk, running);
-        } else if (searches.evictedSince(walk.tag, walk.search, chipId)) {
-            gone = true;
-        } else if (!stale(expected, walk.tagsByChip.get(chipId))) {
-            return true;
-        } else {
-            gone = evict(walk, chip, key);
+        if (running != null ? awaitEviction(walk, running)
+                : searches.evictedSince(walk.tag, walk.search, chipId)) {
+            walk.gone.add(chipId);
+            return State.GONE;
         }
-        (gone ? walk.gone : walk.kept).add(chipId);
-        return !gone;
+        return stale(expected, walk.tagsByChip.get(chipId)) ? State.STALE : State.FRESH;
     }
 
     private static boolean stale(Map<String, String> expected, Map<String, String> chipTags) {
@@ -672,21 +798,33 @@ public class ChipResolver {
 
     private boolean evict(Walk walk, SearchChipsResponse.ChipRecord chip, String key) {
         String chipId = chip.getChipId();
-        CompletableFuture<Boolean> mine = new CompletableFuture<>();
-        CompletableFuture<Boolean> running = evictions.putIfAbsent(chipId, mine);
+        CompletableFuture<Boolean> running = evictions.get(chipId);
         if (running != null) {
             return awaitEviction(walk, running);
         }
+        if (searches.evictedSince(walk.tag, walk.search, chipId)) {
+            return true;
+        }
+        boolean gone = evictNow(walk.tag, key, chip);
+        if (gone) {
+            walk.evicted++;
+        }
+        return gone;
+    }
+
+    private boolean evictNow(String tag, String key, SearchChipsResponse.ChipRecord chip) {
+        String chipId = chip.getChipId();
+        CompletableFuture<Boolean> mine = new CompletableFuture<>();
+        CompletableFuture<Boolean> running = evictions.putIfAbsent(chipId, mine);
+        if (running != null) {
+            return running.join();
+        }
         boolean gone = false;
         try {
-            if (searches.evictedSince(walk.tag, walk.search, chipId)) {
-                gone = true;
-            } else if (deleteStale(chip)) {
-                // The eviction is recorded and the finished create dropped before
-                // waiters learn the outcome, so none of them can take the chip
-                // from the listing or from the create.
-                noteEviction(walk.tag, key, chipId);
-                walk.evicted++;
+            if (deleteStale(chip)) {
+                // The eviction is recorded before waiters learn the outcome, so
+                // none of them can take the chip from an older listing.
+                noteEviction(tag, key, chipId);
                 gone = true;
             }
             return gone;
@@ -708,8 +846,8 @@ public class ChipResolver {
     /**
      * Returns true when the chip is gone: deleted here, or already deleted
      * elsewhere. Returns false when the delete failed and the re-check
-     * didn't find the chip gone, so the resolve keeps it: serving stale data
-     * beats creating a duplicate alongside a chip that wouldn't die.
+     * didn't find the chip gone. The chip then stays next to its replacement
+     * and a later resolve deletes it.
      */
     private boolean deleteStale(SearchChipsResponse.ChipRecord chip) {
         String chipId = chip.getChipId();
@@ -728,7 +866,7 @@ public class ChipResolver {
                         chipId, chip.getTableName());
                 return true;
             }
-            log.warn("Failed to evict stale chip {} for table={}; keeping it this resolve",
+            log.warn("Failed to evict stale chip {} for table={}; a later resolve tries again",
                     chipId, chip.getTableName(), e);
             return false;
         }
@@ -792,7 +930,8 @@ public class ChipResolver {
         }
     }
 
-    private void handleCreateFailure(String key, String table, String partitionValue, IOException e) {
+    /** Returns true when the source is empty, so the replacement is no chip. */
+    private boolean handleCreateFailure(String key, String table, String partitionValue, IOException e) {
         if (isEmptySource(e)) {
             if (emptyRecheckMinutes > 0) {
                 emptySince.put(key, clock.getAsLong());
@@ -801,12 +940,14 @@ public class ChipResolver {
                     ? api.getServerMessage() : e.getMessage();
             log.info("Chip source empty for table={} partition={} message={}",
                     table, partitionValue, message);
+            return true;
         } else if (e instanceof DatalatheApiException api) {
             log.warn("Chip creation failed for table={} partition={} errorCode={} message={}",
                     table, partitionValue, api.getErrorCode(), api.getServerMessage());
         } else {
             log.error("Chip creation failed for table={} partition={}", table, partitionValue, e);
         }
+        return false;
     }
 
     /**
@@ -841,12 +982,59 @@ public class ChipResolver {
     }
 
     private static final class Creation {
+        enum Outcome { RUNNING, SUCCEEDED, FAILED }
+
         CompletableFuture<String> future;
         volatile long completedSequence;
         volatile long nanos;
+        volatile int evicted;
+        private List<Replaced> replaced = new ArrayList<>();
+        private Outcome outcome = Outcome.RUNNING;
+
+        /** Registers a stale chip to delete when this create succeeds. */
+        synchronized Outcome replaces(Replaced stale) {
+            if (outcome == Outcome.RUNNING) {
+                replaced.add(stale);
+            }
+            return outcome;
+        }
+
+        synchronized boolean succeededAndDeleting() {
+            return outcome == Outcome.SUCCEEDED;
+        }
+
+        /** Whether the create found an empty source, which leaves no chip to use. */
+        synchronized boolean replacedByNothing() {
+            return outcome == Outcome.SUCCEEDED && future.isDone()
+                    && !future.isCompletedExceptionally() && future.getNow(null) == null;
+        }
+
+        synchronized List<Replaced> close(boolean succeeded) {
+            outcome = succeeded ? Outcome.SUCCEEDED : Outcome.FAILED;
+            List<Replaced> registered = replaced;
+            replaced = List.of();
+            return registered;
+        }
 
         boolean succeeded() {
             return future.isDone() && !future.isCompletedExceptionally();
+        }
+    }
+
+    /** A stale chip and the number of wanted keys that still wait for its replacement. */
+    private static final class Replaced {
+        final SearchChipsResponse.ChipRecord chip;
+        final String key;
+        final AtomicInteger remaining = new AtomicInteger();
+        private final AtomicBoolean claimed = new AtomicBoolean();
+
+        Replaced(SearchChipsResponse.ChipRecord chip, String key) {
+            this.chip = chip;
+            this.key = key;
+        }
+
+        boolean claim() {
+            return claimed.compareAndSet(false, true);
         }
     }
 
@@ -854,6 +1042,8 @@ public class ChipResolver {
         final Creation creation;
         final boolean started;
         final boolean partitioned;
+        String staleChipId;
+        long staleWaitMillis;
 
         Pending(Creation creation, boolean started, boolean partitioned) {
             this.creation = creation;
@@ -867,7 +1057,7 @@ public class ChipResolver {
         final SharedSearch search;
         final Map<String, Map<String, String>> tagsByChip = new HashMap<>();
         final Set<String> gone = new HashSet<>();
-        final Set<String> kept = new HashSet<>();
+        final Set<String> staleIds = new HashSet<>();
         int evicted;
         long evictionWaitNanos;
 

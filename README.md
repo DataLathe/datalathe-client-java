@@ -24,7 +24,7 @@ The library is published to [Maven Central](https://central.sonatype.com/artifac
 <dependency>
     <groupId>com.datalathe</groupId>
     <artifactId>datalathe-client</artifactId>
-    <version>1.20.0</version>
+    <version>1.21.0</version>
 </dependency>
 ```
 
@@ -227,10 +227,11 @@ chip forever. A factory can opt a table into staleness tracking by overriding
 staleness dimension as its own entry (e.g. a schema version, a load-generation
 date) and change the value when chips staged under the old value must be
 rebuilt. The resolver stamps those tags on every chip it creates for the table
-(atomically with creation, alongside the tenant tag) and, on each resolve,
-deletes any existing chip whose tags are missing an entry or hold a different
-value — the replacement is created in the same pass, so callers never see the
-eviction, and a freshly created chip can never be immediately stale.
+(atomically with creation, alongside the tenant tag). On each resolve, a chip
+whose tags are missing an entry or hold a different value is stale: the
+resolver creates its replacement and deletes the stale chip after that create
+succeeds. Because new chips carry the current values, a freshly created chip
+is never stale at once.
 
 The partition-aware overload `freshnessTags(String table, String
 partitionValue)` is called once per table/partition pair for partitioned
@@ -263,29 +264,62 @@ ChipFactory factory = new ChipFactory() {
 Both methods are called on every resolve, so return precomputed values —
 don't query a database or compute anything expensive there. Dynamic values
 (e.g. the current load generation's max date) belong in the factory's
-constructor, computed once per request. Two caveats: a chip for the table
-created by any other writer without these tags is treated as stale and
-deleted, and eviction is at-least-once — a concurrent resolver may briefly
-see a chip disappear mid-report and self-heal on its next resolve.
+constructor, computed once per request. A chip for the table that any other
+writer created without these tags is treated as stale and replaced.
+
+##### How a stale chip is replaced
+
+The resolver keeps a stale chip until its replacement exists:
+
+- **The create comes first.** A resolve that finds a stale chip starts the
+  create for that table and partition, or joins the create in flight. The
+  resolver deletes the stale chip after the create succeeds.
+- **A failed create leaves the stale chip in place.** The resolver sends no
+  delete, and the next resolve tries the create again.
+- **A stale chip next to a fresh one is deleted when a resolve sees it.** This
+  removes a chip that an earlier delete missed, for example when a server
+  stopped between the create and the delete.
+- **An empty source counts as a replacement.** When the create reports that
+  the source has no rows, the resolver deletes the stale chip and returns no
+  chip for the table.
+- **A chip listed for several partitions** is deleted after the last of those
+  partitions has its replacement.
+
+A report that already holds a stale chip's ID can fail when the delete lands,
+so handle a missing chip in the report call.
 
 One resolver, including its `withCorrelationId` and `withSeries` views, runs
-one eviction per chip at a time. A resolve that finds a chip stale while
-another resolve is evicting it waits for that eviction and uses its outcome:
-when the chip is gone, the resolve creates the replacement or waits for the
-create in flight, and when the chip was kept, the resolve keeps it too. The
-resolver sends one `DELETE` for the chip, and no resolve returns a chip that
-the resolver has evicted or is evicting.
+one delete per chip at a time, and no resolve returns a chip that the resolver
+has deleted or is deleting. Two resolver instances, such as two app servers,
+can still delete the same chip at once, and the engine can answer the losing
+delete with a `500`. When a delete fails with anything other than a `404`, the
+resolver looks the chip up, and looks again after 50, 100, 200, and 400 ms
+while the chip is still listed or the lookup fails. A chip that the last
+lookup still lists, or can't check, stays next to its replacement, and a later
+resolve deletes it.
 
-Two resolver instances, such as two app servers, can still delete the same
-chip at once, and the engine can answer the losing delete with a `500`. When
-a delete fails with anything other than a `404`, the resolver looks the chip
-up. If the chip is gone, the resolve creates the replacement. If the chip is
-still listed, or the lookup fails, the resolver looks again after 50, 100,
-200, and 400 ms, because the other delete can still be in flight. A chip
-that the last lookup still lists, or can't check, stays in use for that
-resolve: the resolver doesn't create a replacement next to a stale chip
-that it can't delete. A `404` on the delete means that the chip is already gone, and
-the resolve creates the replacement at once.
+##### Returning a stale chip while its replacement builds
+
+By default a resolve waits for the replacement and never returns a stale chip.
+When the create fails, the resolve returns no chip for the table.
+
+To return the stale chip instead, override `staleWaitMillis(String table,
+String partitionValue)`. The resolve waits up to that many milliseconds for
+the replacement. When the replacement isn't ready in time, or its create
+failed, the resolve returns the stale chip. The create keeps running, and a
+later resolve returns the new chip.
+
+```java
+@Override
+public long staleWaitMillis(String table, String partitionValue) {
+    // Rows that were deleted at the source must not be shown again.
+    return "uploaded_rows".equals(table) ? -1 : 3_000;
+}
+```
+
+Return a negative value for a table whose old rows must not be shown after the
+source changes. `ResolveStats.chipsStale()` counts the stale chips that a
+resolve returned.
 
 #### Shared chip search
 
@@ -306,11 +340,12 @@ The following rules keep a shared search from changing what a resolve returns:
 - A resolve always sees the chips that this resolver created. The resolver
   keeps a finished create until a search lists the chip and no resolve still
   holds a search that started before the create finished.
-- A resolve doesn't return a chip that this resolver evicted or is evicting,
+- A resolve doesn't return a chip that this resolver deleted or is deleting,
   even when its search still lists the chip. The resolve checks each chip
-  when it reaches the chip in the search result, so an eviction that starts
-  or finishes after the search returned is covered. The same check applies
-  to a chip that the resolve takes from a finished create.
+  when it reaches the chip in the search result, so a delete that starts or
+  finishes after the search returned is covered. The same check applies to a
+  chip that the resolve takes from a finished create, and a finished create
+  whose chip is now stale is not reused.
 - When a shared search fails, each resolve that joined it sends one search of
   its own. Only the resolve that sent the failed search gets the error.
 - A chip that another server registers is visible to the next search, as
@@ -332,9 +367,9 @@ ResolvedChips chips = resolver.withCorrelationId(runId)
     .resolveForTables(tables, partitionValues, "tenant", "42", factory);
 
 ResolveStats stats = chips.stats();
-log.info("resolve found={} created={} awaited={} evicted={} searchMs={} createMs={} waitMs={} totalMs={}",
+log.info("resolve found={} created={} awaited={} evicted={} stale={} searchMs={} createMs={} waitMs={} totalMs={}",
     stats.chipsFound(), stats.chipsCreated(), stats.chipsAwaited(), stats.chipsEvicted(),
-    stats.searchMillis(), stats.createMillis(), stats.waitMillis(), stats.totalMillis());
+    stats.chipsStale(), stats.searchMillis(), stats.createMillis(), stats.waitMillis(), stats.totalMillis());
 ```
 
 The following table describes each value:
@@ -344,7 +379,8 @@ The following table describes each value:
 | `chipsFound()` | Chips that the search found. |
 | `chipsCreated()` | Chips that this call created. A create that returned no chip isn't counted. |
 | `chipsAwaited()` | Chips that this call took from a create that another call started, whether that create was still running or had finished. |
-| `chipsEvicted()` | Stale chips that this call deleted, or found already deleted, before it replaced them. A call that waited while another call evicted a chip doesn't count that chip. |
+| `chipsEvicted()` | Stale chips that this call deleted, or found already deleted, after their replacements existed: chips next to a fresh chip in the search result, and chips replaced by creates that this call started and waited for. A call that waited while another call deleted a chip doesn't count that chip. |
+| `chipsStale()` | Stale chips that this call returned because the replacement wasn't ready within `staleWaitMillis`, or its create failed. |
 | `searchShared()` | `true` when this call used a search that another call sent. |
 | `searchMillis()` | Time this call waited for the chip search, its own or a shared one. |
 | `createMillis()` | Time spent in the creates that this call started, summed over the creates. Creates run in parallel, so the sum can exceed `totalMillis()`. |

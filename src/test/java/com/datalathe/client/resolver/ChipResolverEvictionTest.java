@@ -56,7 +56,16 @@ class ChipResolverEvictionTest {
     }
 
     private static ChipFactory factory(boolean partitioned, Map<String, String> freshness) {
+        return factory(partitioned, freshness, -1);
+    }
+
+    private static ChipFactory factory(boolean partitioned, Map<String, String> freshness, long staleWaitMillis) {
         return new ChipFactory() {
+            @Override
+            public long staleWaitMillis(String table, String partitionValue) {
+                return staleWaitMillis;
+            }
+
             @Override
             public boolean isPartitioned(String table) {
                 return partitioned;
@@ -100,6 +109,18 @@ class ChipResolverEvictionTest {
             tags.add(tag(id, "schema_version", "v1"));
         }
         return found(String.join(",", chips), String.join(",", tags));
+    }
+
+    private static ResolvedChips resolveServingStale(ChipResolver r, long staleWaitMillis) throws Exception {
+        return r.resolveForTables(Set.of("t1"), List.of(), "tenant", "42", factory(false, V2, staleWaitMillis));
+    }
+
+    private void awaitDeletes(int count) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (engine.deletes.size() < count) {
+            assertTrue(System.nanoTime() < deadline, "deletes so far: " + engine.deletes);
+            Thread.sleep(2);
+        }
     }
 
     private FutureTask<ResolvedChips> start(Callable<ResolvedChips> call) {
@@ -238,31 +259,6 @@ class ChipResolverEvictionTest {
     }
 
     @Test
-    void chipEvictedWhileAnOlderListingIsWalkedIsNotDeletedAgain() throws Exception {
-        String listing = staleListing(List.of("t1", "t2"));
-        ScriptedEngine.Reply firstDelete = engine.heldDelete("old-t1");
-        engine.create("t1", "new-t1");
-        engine.create("t2", "new-t2");
-
-        engine.search(listing);
-        FutureTask<ResolvedChips> walking = start(() -> resolve(resolver, Set.of("t1", "t2"), V2));
-        firstDelete.awaitArrived();
-
-        engine.search(listing);
-        assertEquals(List.of("new-t2"), resolve(resolver, Set.of("t2"), V2).allChipIds());
-
-        firstDelete.release();
-        ResolvedChips chips = get(walking);
-
-        assertEquals(Set.of("new-t1", "new-t2"), new HashSet<>(chips.allChipIds()));
-        assertEquals(List.of("old-t1", "old-t2"), engine.deletes);
-        assertEquals(2, engine.creates.size());
-        assertEquals(1, chips.stats().chipsEvicted());
-        assertEquals(1, chips.stats().chipsCreated());
-        assertEquals(1, chips.stats().chipsAwaited());
-    }
-
-    @Test
     void finishedCreateOfAChipBeingEvictedIsNotReturned() throws Exception {
         engine.search(ScriptedEngine.NO_CHIPS);
         engine.create("t1", "old-t1");
@@ -288,9 +284,11 @@ class ChipResolverEvictionTest {
     }
 
     @Test
-    void failedDeleteOfAChipThatStaysKeepsItForEveryWaitingResolve() throws Exception {
+    void resolveThatWaitsOnAFailingDeleteStillGetsTheReplacement() throws Exception {
         String listing = staleListing(List.of("t1"));
         ScriptedEngine.Reply delete = engine.heldFailingDelete("old-t1");
+        engine.failingDelete("old-t1");
+        engine.create("t1", "new-t1");
 
         engine.search(listing);
         FutureTask<ResolvedChips> evictor = start(() -> resolve(resolver, Set.of("t1"), V2));
@@ -303,14 +301,11 @@ class ChipResolverEvictionTest {
 
         for (FutureTask<ResolvedChips> task : List.of(evictor, waiter)) {
             ResolvedChips chips = get(task);
-            assertEquals(List.of("old-t1"), chips.allChipIds());
-            assertEquals(1, chips.stats().chipsFound());
+            assertEquals(List.of("new-t1"), chips.allChipIds());
             assertEquals(0, chips.stats().chipsEvicted());
-            assertEquals(0, chips.stats().chipsCreated());
         }
-        assertEquals(List.of("old-t1"), engine.deletes);
-        assertEquals(1 + resolver.evictRecheckDelaysMillis.length, engine.lookups.size());
-        assertEquals(0, engine.creates.size());
+        assertEquals(List.of("old-t1", "old-t1"), engine.deletes);
+        assertEquals(1, engine.creates.size());
     }
 
     @Test
@@ -338,19 +333,118 @@ class ChipResolverEvictionTest {
     }
 
     @Test
-    void keptChipListedForSeveralPartitionsGetsOneDeleteAndOneRecheck() throws Exception {
+    void chipListedForSeveralPartitionsIsDeletedAfterItsLastReplacement() throws Exception {
         engine.search(found(
                 chip("old", "loans", "2026-01") + "," + chip("old", "loans", "2026-02"),
                 tag("old", "tenant", "42") + "," + tag("old", "schema_version", "v1")));
-        engine.failingDelete("old");
+        ScriptedEngine.Reply first = engine.heldCreate("loans|2026-01", "new-01");
+        ScriptedEngine.Reply second = engine.heldCreate("loans|2026-02", "new-02");
 
-        ResolvedChips chips = resolver.resolveForTables(Set.of("loans"), List.of("2026-01", "2026-02"),
-                "tenant", "42", factory(true, V2));
+        FutureTask<ResolvedChips> task = start(() -> resolver.resolveForTables(Set.of("loans"),
+                List.of("2026-01", "2026-02"), "tenant", "42", factory(true, V2)));
+        first.awaitArrived();
+        second.awaitArrived();
+        first.release();
+        Thread.sleep(100);
+        assertEquals(List.of(), engine.deletes);
+        second.release();
 
-        assertEquals(Set.of("old"), new HashSet<>(chips.allChipIds()));
+        ResolvedChips chips = get(task);
+        assertEquals(Set.of("new-01", "new-02"), new HashSet<>(chips.allChipIds()));
         assertEquals(List.of("old"), engine.deletes);
-        assertEquals(1 + resolver.evictRecheckDelaysMillis.length, engine.lookups.size());
-        assertEquals(0, engine.creates.size());
-        assertEquals(0, chips.stats().chipsEvicted());
+        assertEquals(1, chips.stats().chipsEvicted());
+    }
+
+    @Test
+    void staleChipIsReturnedWhenItsReplacementIsNotReadyWithinTheWait() throws Exception {
+        engine.search(staleListing(List.of("t1")));
+        ScriptedEngine.Reply create = engine.heldCreate("t1", "new-t1");
+
+        ResolvedChips early = resolveServingStale(resolver, 20);
+
+        assertEquals(List.of("old-t1"), early.allChipIds());
+        assertEquals(1, early.stats().chipsStale());
+        assertEquals(0, early.stats().chipsCreated());
+        assertEquals(List.of(), engine.deletes);
+
+        create.release();
+        awaitDeletes(1);
+        engine.search(ScriptedEngine.NO_CHIPS);
+        ResolvedChips later = resolveServingStale(resolver, 20);
+
+        assertEquals(List.of("new-t1"), later.allChipIds());
+        assertEquals(0, later.stats().chipsStale());
+        assertEquals(List.of("old-t1"), engine.deletes);
+        assertEquals(1, engine.creates.size());
+    }
+
+    @Test
+    void waitThatEndsWhileTheStaleChipIsBeingDeletedReturnsTheReplacement() throws Exception {
+        engine.search(staleListing(List.of("t1")));
+        engine.create("t1", "new-t1");
+        ScriptedEngine.Reply delete = engine.heldDelete("old-t1");
+
+        FutureTask<ResolvedChips> task = start(() -> resolveServingStale(resolver, 20));
+        delete.awaitArrived();
+        Thread.sleep(100);
+        delete.release();
+
+        ResolvedChips chips = get(task);
+        assertEquals(List.of("new-t1"), chips.allChipIds());
+        assertEquals(0, chips.stats().chipsStale());
+    }
+
+    @Test
+    void replacementReadyWithinTheWaitIsReturned() throws Exception {
+        engine.search(staleListing(List.of("t1")));
+        engine.create("t1", "new-t1");
+
+        ResolvedChips chips = resolveServingStale(resolver, 5_000);
+
+        assertEquals(List.of("new-t1"), chips.allChipIds());
+        assertEquals(0, chips.stats().chipsStale());
+        assertEquals(1, chips.stats().chipsEvicted());
+        assertEquals(List.of("old-t1"), engine.deletes);
+    }
+
+    @Test
+    void staleChipIsReturnedWhenItsReplacementFailsToBuild() throws Exception {
+        engine.search(staleListing(List.of("t1")));
+
+        ResolvedChips chips = resolveServingStale(resolver, 5_000);
+
+        assertEquals(List.of("old-t1"), chips.allChipIds());
+        assertEquals(1, chips.stats().chipsStale());
+        assertEquals(1, engine.creates.size());
+        assertEquals(List.of(), engine.deletes);
+    }
+
+    @Test
+    void staleChipOfASourceThatIsNowEmptyIsDeletedAndNotReturned() throws Exception {
+        engine.search(staleListing(List.of("t1")));
+        engine.emptySource("t1");
+
+        ResolvedChips chips = resolveServingStale(resolver, 5_000);
+
+        assertEquals(List.of(), chips.allChipIds());
+        assertEquals(0, chips.stats().chipsStale());
+        assertEquals(List.of("old-t1"), engine.deletes);
+    }
+
+    @Test
+    void chipThisResolverCreatedIsReplacedOnceItIsStale() throws Exception {
+        engine.search(ScriptedEngine.NO_CHIPS);
+        engine.create("t1", "old-t1");
+        assertEquals(List.of("old-t1"),
+                resolve(resolver, Set.of("t1"), Map.of("schema_version", "v1")).allChipIds());
+
+        engine.create("t1", "new-t1");
+        engine.search(staleListing(List.of("t1")));
+        ResolvedChips chips = resolve(resolver, Set.of("t1"), V2);
+
+        assertEquals(List.of("new-t1"), chips.allChipIds());
+        assertEquals(1, chips.stats().chipsCreated());
+        assertEquals(List.of("old-t1"), engine.deletes);
+        assertEquals(2, engine.creates.size());
     }
 }

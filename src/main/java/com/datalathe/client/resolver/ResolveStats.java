@@ -12,25 +12,27 @@ package com.datalathe.client.resolver;
 public final class ResolveStats {
 
     /** Stats with every count and time at zero. */
-    public static final ResolveStats NONE = new ResolveStats(0, 0, 0, 0, false, 0, 0, 0, 0);
+    public static final ResolveStats NONE = new ResolveStats(0, 0, 0, 0, 0, false, 0, 0, 0, 0);
 
     private final int chipsFound;
     private final int chipsCreated;
     private final int chipsAwaited;
     private final int chipsEvicted;
+    private final int chipsStale;
     private final boolean searchShared;
     private final long searchMillis;
     private final long createMillis;
     private final long waitMillis;
     private final long totalMillis;
 
-    ResolveStats(int chipsFound, int chipsCreated, int chipsAwaited, int chipsEvicted,
+    ResolveStats(int chipsFound, int chipsCreated, int chipsAwaited, int chipsEvicted, int chipsStale,
                         boolean searchShared, long searchMillis, long createMillis, long waitMillis,
                         long totalMillis) {
         this.chipsFound = chipsFound;
         this.chipsCreated = chipsCreated;
         this.chipsAwaited = chipsAwaited;
         this.chipsEvicted = chipsEvicted;
+        this.chipsStale = chipsStale;
         this.searchShared = searchShared;
         this.searchMillis = searchMillis;
         this.createMillis = createMillis;
@@ -58,12 +60,22 @@ public final class ResolveStats {
     }
 
     /**
-     * Stale chips that this call deleted, or found already deleted, before
-     * replacing them. A call that waited while another call on the same
-     * resolver evicted a chip doesn't count that chip.
+     * Stale chips that this call deleted, or found already deleted, after
+     * their replacements existed: chips next to a fresh chip that the search
+     * listed, and chips replaced by creates that this call started and waited
+     * for. A call that waited while another call on the same resolver evicted
+     * a chip doesn't count that chip.
      */
     public int chipsEvicted() {
         return chipsEvicted;
+    }
+
+    /**
+     * Stale chips that this call returned because the replacement wasn't
+     * ready within {@link ChipFactory#staleWaitMillis}, or its create failed.
+     */
+    public int chipsStale() {
+        return chipsStale;
     }
 
     /**
@@ -110,6 +122,7 @@ public final class ResolveStats {
                 + ", chipsCreated=" + chipsCreated
                 + ", chipsAwaited=" + chipsAwaited
                 + ", chipsEvicted=" + chipsEvicted
+                + ", chipsStale=" + chipsStale
                 + ", searchShared=" + searchShared
                 + ", searchMillis=" + searchMillis
                 + ", createMillis=" + createMillis
