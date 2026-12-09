@@ -100,11 +100,11 @@ class ChipResolverFreshnessTest {
     }
 
     @Test
-    void staleChipIsEvictedAndRecreatedInOnePass() throws Exception {
+    void staleChipIsDeletedAfterItsReplacementIsCreated() throws Exception {
         enqueueSearch(chip("c1", "users", null),
                 tag("c1", "tenant", "42") + "," + tag("c1", "schema_version", "v1"));
-        enqueueJson(200, "{}");
         enqueueJson(200, "{\"chip_id\":\"c2\"}");
+        enqueueJson(200, "{}");
 
         ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
                 "tenant", "42", factory(false, Map.of("schema_version", "v2")));
@@ -112,9 +112,9 @@ class ChipResolverFreshnessTest {
         assertEquals(List.of("c2"), resolved.allChipIds());
         List<RecordedRequest> requests = drainRequests();
         assertEquals(3, requests.size());
-        assertEquals("DELETE", requests.get(1).getMethod());
-        assertTrue(requests.get(1).getPath().endsWith("/lathe/chips/c1"));
-        assertEquals("POST", requests.get(2).getMethod());
+        assertEquals("POST", requests.get(1).getMethod());
+        assertEquals("DELETE", requests.get(2).getMethod());
+        assertTrue(requests.get(2).getPath().endsWith("/lathe/chips/c1"));
     }
 
     @Test
@@ -132,8 +132,8 @@ class ChipResolverFreshnessTest {
     @Test
     void untaggedChipWithDeclaredFreshnessIsEvicted() throws Exception {
         enqueueSearch(chip("c1", "users", null), tag("c1", "tenant", "42"));
-        enqueueJson(200, "{}");
         enqueueJson(200, "{\"chip_id\":\"c2\"}");
+        enqueueJson(200, "{}");
 
         ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
                 "tenant", "42", factory(false, Map.of("schema_version", "v2")));
@@ -159,8 +159,8 @@ class ChipResolverFreshnessTest {
                 tag("c1", "tenant", "42") + ","
                         + tag("c1", "schema_version", "v2") + ","
                         + tag("c1", "latest_max_date", "2026-07-31"));
-        enqueueJson(200, "{}");
         enqueueJson(200, "{\"chip_id\":\"c2\"}");
+        enqueueJson(200, "{}");
 
         ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
                 "tenant", "42",
@@ -189,20 +189,37 @@ class ChipResolverFreshnessTest {
     void concurrentEvictDelete404StillRecreates() throws Exception {
         enqueueSearch(chip("c1", "users", null),
                 tag("c1", "tenant", "42") + "," + tag("c1", "schema_version", "v1"));
-        enqueueJson(404, "{\"error_code\":\"chip_not_found\",\"chip_id\":\"c1\",\"error\":\"gone\"}");
         enqueueJson(200, "{\"chip_id\":\"c2\"}");
+        enqueueJson(404, "{\"error_code\":\"chip_not_found\",\"chip_id\":\"c1\",\"error\":\"gone\"}");
 
         ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
                 "tenant", "42", factory(false, Map.of("schema_version", "v2")));
 
         assertEquals(List.of("c2"), resolved.allChipIds());
+        assertEquals(1, resolved.stats().chipsEvicted());
         assertEquals(3, server.getRequestCount());
     }
 
     @Test
-    void deleteFailureWithChipStillPresentKeepsStaleChip() throws Exception {
+    void failedCreateLeavesTheStaleChipAndSendsNoDelete() throws Exception {
         enqueueSearch(chip("c1", "users", null),
                 tag("c1", "tenant", "42") + "," + tag("c1", "schema_version", "v1"));
+        enqueueJson(500, "{\"error_code\":\"INTERNAL\",\"message\":\"boom\"}");
+
+        ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
+                "tenant", "42", factory(false, Map.of("schema_version", "v2")));
+
+        assertEquals(List.of(), resolved.allChipIds());
+        List<RecordedRequest> requests = drainRequests();
+        assertEquals(2, requests.size());
+        assertEquals("POST", requests.get(1).getMethod());
+    }
+
+    @Test
+    void deleteFailureWithChipStillPresentReturnsTheReplacement() throws Exception {
+        enqueueSearch(chip("c1", "users", null),
+                tag("c1", "tenant", "42") + "," + tag("c1", "schema_version", "v1"));
+        enqueueJson(200, "{\"chip_id\":\"c2\"}");
         enqueueJson(500, "{\"error_code\":\"INTERNAL\",\"message\":\"boom\"}");
         for (int lookup = 0; lookup < 3; lookup++) {
             enqueueSearch(chip("c1", "users", null), tag("c1", "tenant", "42"));
@@ -212,48 +229,35 @@ class ChipResolverFreshnessTest {
         ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
                 "tenant", "42", factory(false, Map.of("schema_version", "v2")));
 
-        assertEquals(List.of("c1"), resolved.allChipIds());
-        assertEquals(5, server.getRequestCount());
+        assertEquals(List.of("c2"), resolved.allChipIds());
+        assertEquals(0, resolved.stats().chipsEvicted());
+        assertEquals(6, server.getRequestCount());
     }
 
     @Test
-    void deleteFailureWithChipGoneOnALaterLookupRecreates() throws Exception {
+    void deleteFailureWithChipGoneOnALaterLookupCountsTheEviction() throws Exception {
         enqueueSearch(chip("c1", "users", null),
                 tag("c1", "tenant", "42") + "," + tag("c1", "schema_version", "v1"));
+        enqueueJson(200, "{\"chip_id\":\"c2\"}");
         enqueueJson(500, "{\"error_code\":\"INTERNAL\",\"message\":\"boom\"}");
         enqueueSearch(chip("c1", "users", null), tag("c1", "tenant", "42"));
         enqueueJson(503, "{\"error_code\":\"UNAVAILABLE\",\"message\":\"down\"}");
         enqueueJson(404, "{\"error_code\":\"chip_not_found\",\"chip_id\":\"c1\",\"error\":\"gone\"}");
-        enqueueJson(200, "{\"chip_id\":\"c2\"}");
         resolver.evictRecheckDelaysMillis = new long[] {1, 1};
 
         ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
                 "tenant", "42", factory(false, Map.of("schema_version", "v2")));
 
         assertEquals(List.of("c2"), resolved.allChipIds());
+        assertEquals(1, resolved.stats().chipsEvicted());
         assertEquals(6, server.getRequestCount());
     }
 
     @Test
-    void deleteFailureWithChipGoneRecreates() throws Exception {
+    void deleteFailureWithLookupFailureLeavesTheStaleChip() throws Exception {
         enqueueSearch(chip("c1", "users", null),
                 tag("c1", "tenant", "42") + "," + tag("c1", "schema_version", "v1"));
-        server.enqueue(new MockResponse().setResponseCode(500)
-                .setBody("Chip query failed: Chip manager returned status: 404 Not Found GET /chip/c1"));
-        enqueueJson(404, "{\"error_code\":\"chip_not_found\",\"chip_id\":\"c1\",\"error\":\"gone\"}");
         enqueueJson(200, "{\"chip_id\":\"c2\"}");
-
-        ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
-                "tenant", "42", factory(false, Map.of("schema_version", "v2")));
-
-        assertEquals(List.of("c2"), resolved.allChipIds());
-        assertEquals(4, server.getRequestCount());
-    }
-
-    @Test
-    void deleteFailureWithLookupFailureKeepsStaleChip() throws Exception {
-        enqueueSearch(chip("c1", "users", null),
-                tag("c1", "tenant", "42") + "," + tag("c1", "schema_version", "v1"));
         enqueueJson(500, "{\"error_code\":\"INTERNAL\",\"message\":\"boom\"}");
         enqueueJson(503, "{\"error_code\":\"UNAVAILABLE\",\"message\":\"down\"}");
         enqueueJson(503, "{\"error_code\":\"UNAVAILABLE\",\"message\":\"down\"}");
@@ -262,8 +266,27 @@ class ChipResolverFreshnessTest {
         ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
                 "tenant", "42", factory(false, Map.of("schema_version", "v2")));
 
-        assertEquals(List.of("c1"), resolved.allChipIds());
-        assertEquals(4, server.getRequestCount());
+        assertEquals(List.of("c2"), resolved.allChipIds());
+        assertEquals(0, resolved.stats().chipsEvicted());
+        assertEquals(5, server.getRequestCount());
+    }
+
+    @Test
+    void staleChipNextToAFreshOneIsDeletedWithoutACreate() throws Exception {
+        enqueueSearch(chip("c1", "users", null) + "," + chip("c2", "users", null),
+                tag("c1", "tenant", "42") + "," + tag("c1", "schema_version", "v1") + ","
+                        + tag("c2", "tenant", "42") + "," + tag("c2", "schema_version", "v2"));
+        enqueueJson(200, "{}");
+
+        ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
+                "tenant", "42", factory(false, Map.of("schema_version", "v2")));
+
+        assertEquals(List.of("c2"), resolved.allChipIds());
+        assertEquals(1, resolved.stats().chipsEvicted());
+        List<RecordedRequest> requests = drainRequests();
+        assertEquals(2, requests.size());
+        assertEquals("DELETE", requests.get(1).getMethod());
+        assertTrue(requests.get(1).getPath().endsWith("/lathe/chips/c1"));
     }
 
     @Test
@@ -271,8 +294,8 @@ class ChipResolverFreshnessTest {
         enqueueSearch(chip("c1", "loans", "2026-01") + "," + chip("c2", "loans", "2026-02"),
                 tag("c1", "tenant", "42") + "," + tag("c1", "schema_version", "v1") + ","
                         + tag("c2", "tenant", "42") + "," + tag("c2", "schema_version", "v2"));
-        enqueueJson(200, "{}");
         enqueueJson(200, "{\"chip_id\":\"c3\"}");
+        enqueueJson(200, "{}");
 
         ResolvedChips resolved = resolver.resolveForTables(Set.of("loans"),
                 List.of("2026-01", "2026-02"),
@@ -281,8 +304,8 @@ class ChipResolverFreshnessTest {
         assertEquals(Set.of("c2", "c3"), Set.copyOf(resolved.allChipIds()));
         List<RecordedRequest> requests = drainRequests();
         assertEquals(3, requests.size());
-        assertEquals("DELETE", requests.get(1).getMethod());
-        assertTrue(requests.get(1).getPath().endsWith("/lathe/chips/c1"));
+        assertEquals("DELETE", requests.get(2).getMethod());
+        assertTrue(requests.get(2).getPath().endsWith("/lathe/chips/c1"));
     }
 
     @Test
@@ -328,8 +351,8 @@ class ChipResolverFreshnessTest {
         enqueueSearch(chip("c1", "loans", "2026-01") + "," + chip("c2", "loans", "2026-02"),
                 tag("c1", "tenant", "42") + "," + tag("c1", "last_calc", "10:00") + ","
                         + tag("c2", "tenant", "42") + "," + tag("c2", "last_calc", "11:00"));
-        enqueueJson(200, "{}");
         enqueueJson(200, "{\"chip_id\":\"c3\"}");
+        enqueueJson(200, "{}");
 
         ResolvedChips resolved = resolver.resolveForTables(Set.of("loans"),
                 List.of("2026-01", "2026-02"),
@@ -340,8 +363,8 @@ class ChipResolverFreshnessTest {
         assertEquals(Set.of("c2", "c3"), Set.copyOf(resolved.allChipIds()));
         List<RecordedRequest> requests = drainRequests();
         assertEquals(3, requests.size());
-        assertEquals("DELETE", requests.get(1).getMethod());
-        assertTrue(requests.get(1).getPath().endsWith("/lathe/chips/c1"));
+        assertEquals("DELETE", requests.get(2).getMethod());
+        assertTrue(requests.get(2).getPath().endsWith("/lathe/chips/c1"));
     }
 
     @Test
@@ -370,8 +393,8 @@ class ChipResolverFreshnessTest {
     void partitionWithNullFreshnessIsNotChecked() throws Exception {
         enqueueSearch(chip("c1", "loans", "2026-01") + "," + chip("c2", "loans", "2026-02"),
                 tag("c1", "tenant", "42") + "," + tag("c2", "tenant", "42"));
-        enqueueJson(200, "{}");
         enqueueJson(200, "{\"chip_id\":\"c3\"}");
+        enqueueJson(200, "{}");
 
         ResolvedChips resolved = resolver.resolveForTables(Set.of("loans"),
                 List.of("2026-01", "2026-02"),
@@ -381,16 +404,16 @@ class ChipResolverFreshnessTest {
         assertEquals(Set.of("c1", "c3"), Set.copyOf(resolved.allChipIds()));
         List<RecordedRequest> requests = drainRequests();
         assertEquals(3, requests.size());
-        assertEquals("DELETE", requests.get(1).getMethod());
-        assertTrue(requests.get(1).getPath().endsWith("/lathe/chips/c2"));
+        assertEquals("DELETE", requests.get(2).getMethod());
+        assertTrue(requests.get(2).getPath().endsWith("/lathe/chips/c2"));
     }
 
     @Test
     void unpartitionedTableUsesNullPartitionFreshness() throws Exception {
         enqueueSearch(chip("c1", "users", null),
                 tag("c1", "tenant", "42") + "," + tag("c1", "last_calc", "10:00"));
-        enqueueJson(200, "{}");
         enqueueJson(200, "{\"chip_id\":\"c2\"}");
+        enqueueJson(200, "{}");
 
         ResolvedChips resolved = resolver.resolveForTables(Set.of("users"), List.of(),
                 "tenant", "42", perPartitionFactory(false,
@@ -404,9 +427,9 @@ class ChipResolverFreshnessTest {
     void freshnessTagsComputedOncePerTablePartitionPerResolve() throws Exception {
         enqueueSearch(chip("c1", "loans", "2026-01"),
                 tag("c1", "tenant", "42") + "," + tag("c1", "last_calc", "10:00"));
-        enqueueJson(200, "{}");
         enqueueJson(200, "{\"chip_id\":\"c2\"}");
         enqueueJson(200, "{\"chip_id\":\"c3\"}");
+        enqueueJson(200, "{}");
 
         Map<String, Integer> calls = new java.util.concurrent.ConcurrentHashMap<>();
         ChipFactory counting = new ChipFactory() {

@@ -2,9 +2,12 @@ package com.datalathe.client.resolver;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.datalathe.client.ChipNotFoundException;
 import com.datalathe.client.DatalatheClient;
+import com.datalathe.client.types.GenerateReportResponse;
 import com.datalathe.client.SearchChipsResponse;
 import com.datalathe.client.types.ChipSource;
 import com.datalathe.client.types.SourceType;
@@ -176,5 +179,29 @@ class ChipResolverIntegrationTest {
         assertEquals(listed, returned);
         assertEquals(1, evicted);
         assertEquals(1, created);
+    }
+
+    @Test
+    void staleChipInASeriesIsReplacedAndTheSeriesReadsTheNewChip() throws Exception {
+        String seriesTagValue = tagValue + "-series";
+        String series = "int-java-resolver-" + seriesTagValue;
+        ChipResolver resolver = new ChipResolver(client).withSeries((key, value) -> series);
+        String oldChipId = resolver
+                .resolveForTables(Set.of(TABLE_NAME), List.of(), TAG_KEY, seriesTagValue, factory("v1"))
+                .allChipIds().get(0);
+        createdChipIds.add(oldChipId);
+
+        ResolvedChips replaced = resolver.resolveForTables(
+                Set.of(TABLE_NAME), List.of(), TAG_KEY, seriesTagValue, factory("v2"));
+        createdChipIds.addAll(replaced.allChipIds());
+
+        assertEquals(1, replaced.size());
+        assertFalse(replaced.allChipIds().contains(oldChipId));
+        assertEquals(1, replaced.stats().chipsEvicted());
+        assertThrows(ChipNotFoundException.class, () -> client.getChip(oldChipId));
+        Map<Integer, GenerateReportResponse.Result> results = client.generateReport(
+                List.of("series:" + series + "@latest"),
+                List.of("SELECT COUNT(*) FROM " + TABLE_NAME));
+        assertEquals("5", results.get(0).getResult().get(0).get(0));
     }
 }

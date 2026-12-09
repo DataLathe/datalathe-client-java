@@ -76,10 +76,11 @@ public interface ChipFactory {
      *
      * <p>When non-empty, the {@link ChipResolver} stamps these tags on every
      * chip it creates for the table (atomically with creation, alongside the
-     * tenant tag) and, on each resolve, deletes any existing chip whose tags
-     * are missing an entry or carry a different value — the replacement is
-     * created in the same pass. Because new chips are stamped with the
-     * current values, a freshly created chip can never be immediately stale.</p>
+     * tenant tag). On each resolve, an existing chip whose tags are missing
+     * an entry or carry a different value is stale: the resolver creates its
+     * replacement and deletes the stale chip after that create succeeds.
+     * Because new chips are stamped with the current values, a freshly
+     * created chip can never be immediately stale.</p>
      *
      * <p>Semantics are equality-only by design: encode each staleness
      * dimension as its own entry (e.g. a schema version, a load-generation
@@ -93,11 +94,10 @@ public interface ChipFactory {
      * factory's constructor, computed once per request.</p>
      *
      * <p>Caveats: a chip for the table created by any other writer without
-     * these tags is treated as stale and deleted; on a partitioned table a
-     * value change evicts every partition's chip at once, so the next resolve
-     * re-stages all of them; and eviction is at-least-once — a concurrent
-     * resolver may briefly see a chip disappear mid-report and self-heal on
-     * its next resolve.</p>
+     * these tags is treated as stale and replaced; on a partitioned table a
+     * value change makes every partition's chip stale at once, so the next
+     * resolve re-stages all of them; and a report that already holds a stale
+     * chip's ID can fail when the delete lands.</p>
      *
      * @param table the table name
      * @return expected tag entries, or null/empty for no freshness tracking
@@ -150,5 +150,27 @@ public interface ChipFactory {
      */
     default Map<String, String> additionalTags(String table, String partitionValue) {
         return null;
+    }
+
+    /**
+     * How long a resolve waits for the replacement of a stale chip before it
+     * returns the stale chip, in milliseconds. A negative value, the default,
+     * never returns a stale chip: the resolve waits for the replacement, and
+     * leaves the table out when the create fails.
+     *
+     * <p>With zero or more, a resolve that finds a stale chip waits up to
+     * this long for the replacement. When the replacement isn't ready, or its
+     * create failed, the resolve returns the stale chip and
+     * {@link ResolveStats#chipsStale()} counts it. The create keeps running,
+     * and a later resolve returns the new chip. Return a negative value for a
+     * table whose old rows must not be shown after its source changes, for
+     * example after rows are deleted.</p>
+     *
+     * @param table          the table name
+     * @param partitionValue the partition value, or null for unpartitioned tables
+     * @return the wait in milliseconds, or a negative value to never return a stale chip
+     */
+    default long staleWaitMillis(String table, String partitionValue) {
+        return -1;
     }
 }
