@@ -384,9 +384,9 @@ class ChipResolverEvictionTest {
         engine.create("t1", "new-t1");
         ScriptedEngine.Reply delete = engine.heldDelete("old-t1");
 
-        FutureTask<ResolvedChips> task = start(() -> resolveServingStale(resolver, 20));
+        FutureTask<ResolvedChips> task = start(() -> resolveServingStale(resolver, 1_000));
         delete.awaitArrived();
-        Thread.sleep(100);
+        Thread.sleep(1_300);
         delete.release();
 
         ResolvedChips chips = get(task);
