@@ -42,6 +42,10 @@ public class CreateChipRequest {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private SeriesRef series;
 
+    @JsonProperty("priority")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private IngestPriority priority;
+
     public CreateChipRequest(SourceType sourceType, ChipSource source) {
         this.sourceType = sourceType;
         this.source = source;
