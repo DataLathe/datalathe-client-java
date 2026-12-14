@@ -9,6 +9,7 @@ import com.datalathe.client.types.ChipSource;
 import com.datalathe.client.types.IngestJob;
 import com.datalathe.client.types.IngestJobHandle;
 import com.datalathe.client.types.IngestJobStatus;
+import com.datalathe.client.types.IngestPriority;
 import com.datalathe.client.types.SourceType;
 import java.io.IOException;
 import java.time.Duration;
@@ -72,6 +73,34 @@ class IngestJobsTest {
         assertTrue(body.contains("\"async\":true"));
         assertTrue(body.contains("\"source_type\":\"MYSQL\""));
         assertTrue(body.contains("\"table_name\":\"users\""));
+    }
+
+    @Test
+    void createChipAsyncSendsALowPriority() throws Exception {
+        enqueueJson(202, "{\"job_id\":\"job-1\",\"chip_id\":\"chip-1\"}");
+        ChipSource source = ChipSource.builder()
+                .sourceType(SourceType.MYSQL)
+                .databaseName("test_db")
+                .query("SELECT * FROM users")
+                .build();
+
+        client.createChipAsync(source, null, null, null, IngestPriority.LOW);
+
+        assertTrue(server.takeRequest().getBody().readUtf8().contains("\"priority\":\"low\""));
+    }
+
+    @Test
+    void createChipAsyncLeavesOutAnUnsetPriority() throws Exception {
+        enqueueJson(202, "{\"job_id\":\"job-1\",\"chip_id\":\"chip-1\"}");
+        ChipSource source = ChipSource.builder()
+                .sourceType(SourceType.MYSQL)
+                .databaseName("test_db")
+                .query("SELECT * FROM users")
+                .build();
+
+        client.createChipAsync(source, null, null, null);
+
+        assertTrue(!server.takeRequest().getBody().readUtf8().contains("priority"));
     }
 
     @Test

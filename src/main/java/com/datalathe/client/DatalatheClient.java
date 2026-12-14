@@ -697,6 +697,25 @@ public class DatalatheClient {
      */
     public IngestJobHandle createChipAsync(ChipSource source, String chipId, Map<String, String> tags,
                                            SeriesRef series) throws IOException {
+        return createChipAsync(source, chipId, tags, series, null);
+    }
+
+    /**
+     * Submits an asynchronous chip-creating ingest in the given queue lane.
+     * Use {@link IngestPriority#LOW} for background builds that nobody waits
+     * on, so builds a caller is waiting for run first.
+     *
+     * @param source   The fully configured source
+     * @param chipId   Optional chip ID to use
+     * @param tags     Optional tags to apply atomically with creation
+     * @param series   Optional series to publish the chip into
+     * @param priority Optional queue lane; {@code null} means normal
+     * @return A handle with the job ID and the chip ID being created
+     * @throws IOException              if the API call fails
+     * @throws IllegalArgumentException if sourceType is not set on the source
+     */
+    public IngestJobHandle createChipAsync(ChipSource source, String chipId, Map<String, String> tags,
+                                           SeriesRef series, IngestPriority priority) throws IOException {
         if (source.getSourceType() == null) {
             throw new IllegalArgumentException("sourceType must be set on the Source");
         }
@@ -708,6 +727,7 @@ public class DatalatheClient {
         request.setTags(tags);
         request.setFailIfEmpty(source.getFailIfEmpty());
         request.setSeries(series);
+        request.setPriority(priority);
         request.setAsync(true);
         return post("/lathe/stage/data", request, IngestJobHandle.class);
     }

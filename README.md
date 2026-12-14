@@ -24,7 +24,7 @@ The library is published to [Maven Central](https://central.sonatype.com/artifac
 <dependency>
     <groupId>com.datalathe</groupId>
     <artifactId>datalathe-client</artifactId>
-    <version>1.21.0</version>
+    <version>1.22.0</version>
 </dependency>
 ```
 
@@ -446,6 +446,15 @@ job that waits for another engine to take it. `getErrorCode()` says why a job
 failed, and `getResumeAttempts()` counts its automatic resumes. All four are
 null on an engine that doesn't send them. `waitForIngest` keeps waiting on a
 failed job while it's resumable.
+
+Pass `IngestPriority.LOW` to the five-argument `createChipAsync` for background
+builds that nobody waits on. The engine starts a low job only when no normal job
+is queued, so builds a caller waits for go first. `null` and the four-argument
+overload mean normal. Engines before 2.2.0 ignore the priority.
+
+```java
+client.createChipAsync(source, chipId, tags, null, IngestPriority.LOW);
+```
 
 `ChipResolver.withCorrelationId` returns a view on the same resolver: it
 shares the executor, the in-flight creates, the in-flight chip searches and
