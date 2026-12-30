@@ -137,6 +137,32 @@ class DatalatheResultSetTest {
     }
 
     @Test
+    void testGetBooleanOnNumericColumns() throws SQLException {
+        Schema flag = new Schema();
+        flag.setName("flag");
+        flag.setDataType("Int8");
+        List<List<String>> rows = new ArrayList<>();
+        for (String v : new String[] { "1", "0", "2", "0.0" }) {
+            List<String> row = new ArrayList<>();
+            row.add(v);
+            rows.add(row);
+        }
+        Result result = new Result();
+        result.setResult(rows);
+        result.setSchema(List.of(flag));
+        DatalatheResultSet rs = new DatalatheResultSet(result);
+
+        rs.next();
+        assertTrue(rs.getBoolean(1));
+        rs.next();
+        assertFalse(rs.getBoolean("flag"));
+        rs.next();
+        assertTrue(rs.getBoolean(1));
+        rs.next();
+        assertFalse(rs.getBoolean(1));
+    }
+
+    @Test
     void testGetDouble() throws SQLException {
         resultSet.next();
         assertEquals(95.5, resultSet.getDouble(5), 0.001);
@@ -411,5 +437,53 @@ class DatalatheResultSetTest {
         assertEquals(0, metaData.getColumnCount());
 
         emptyResultSet.close();
+    }
+
+    @Test
+    void testNonFiniteFloatingPointValues() throws SQLException {
+        Schema doubleCol = new Schema();
+        doubleCol.setName("ratio");
+        doubleCol.setDataType("Float64");
+        Schema floatCol = new Schema();
+        floatCol.setName("ratio32");
+        floatCol.setDataType("Float32");
+
+        List<List<String>> rows = new ArrayList<>();
+        for (String v : List.of("inf", "-inf", "NaN", "nan", "Infinity", "-Infinity", "2.5")) {
+            rows.add(List.of(v, v));
+        }
+        Result result = new Result();
+        result.setResult(rows);
+        result.setSchema(List.of(doubleCol, floatCol));
+        DatalatheResultSet rs = new DatalatheResultSet(result);
+
+        double[] doubles = {
+            Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NaN, Double.NaN,
+            Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 2.5
+        };
+        for (double expected : doubles) {
+            assertTrue(rs.next());
+            assertEquals(expected, rs.getDouble(1));
+            assertEquals(expected, rs.getDouble("ratio"));
+            assertEquals((float) expected, rs.getFloat(2));
+            assertEquals(expected, rs.getObject(1));
+            assertEquals((float) expected, rs.getObject(2));
+            assertFalse(rs.wasNull());
+        }
+        assertFalse(rs.next());
+    }
+
+    @Test
+    void testUnparseableDoubleStillFails() throws SQLException {
+        Schema col = new Schema();
+        col.setName("v");
+        col.setDataType("Float64");
+        Result result = new Result();
+        result.setResult(List.of(List.of("infinite")));
+        result.setSchema(List.of(col));
+        DatalatheResultSet rs = new DatalatheResultSet(result);
+
+        assertTrue(rs.next());
+        assertThrows(NumberFormatException.class, () -> rs.getDouble(1));
     }
 }

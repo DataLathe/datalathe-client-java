@@ -15,14 +15,51 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 public class DatalatheClient {
     private static final Logger logger = LogManager.getLogger(DatalatheClient.class);
+
+    /**
+     * How long an idle pooled connection is kept before it is evicted.
+     *
+     * <p>A load balancer or reverse proxy in front of the engine closes idle
+     * connections on its own schedule, and does so without telling the client.
+     * A pooled connection that outlives the proxy's idle timeout is dead but
+     * still looks reusable, so the next request written to it blocks until
+     * {@code readTimeout} expires: five minutes of apparent hang with nothing
+     * reaching the engine.</p>
+     *
+     * <p>OkHttp's own default is five minutes, which collides exactly with a
+     * common proxy setting. Thirty seconds sits below every default we have
+     * seen (AWS load balancers ship with sixty), so the pool always discards a
+     * connection before the far end does.</p>
+     */
+    private static final long IDLE_CONNECTION_KEEP_ALIVE_SECONDS = 30;
+
+    /**
+     * Covers the requests one engine admits at once by default (32 report
+     * queries, 8 AI requests, 4 chip queries) with room for catalog calls.
+     */
+    private static final int MAX_IDLE_CONNECTIONS = 64;
+
+    /**
+     * Default read timeout for catalog calls: chip search, chip lookup, ingest
+     * job status, connection and license status, and tag writes. The engine
+     * answers these in milliseconds. A call that gets no response in this time
+     * is sent once more, and a second timeout is thrown as
+     * {@link java.net.SocketTimeoutException}. Stagings, reports, and AI
+     * requests keep the five-minute read timeout.
+     */
+    public static final Duration DEFAULT_CATALOG_TIMEOUT = Duration.ofSeconds(5);
+
+    /** Header carrying the caller's correlation ID; see {@link #withCorrelationId}. */
+    public static final String CORRELATION_ID_HEADER = "X-Correlation-ID";
+    private static final Pattern CORRELATION_ID_PATTERN = Pattern.compile("[A-Za-z0-9._:-]{1,128}");
     private final String baseUrl;
     private final Map<String, String> defaultHeaders;
     private final OkHttpClient client;
-    private final ObjectMapper objectMapper = new ObjectMapper()
-            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    private final ObjectMapper objectMapper;
     private final MediaType JSON = MediaType.parse("application/json; charset=utf-8");
 
     /**
@@ -64,21 +101,64 @@ public class DatalatheClient {
     /**
      * Constructs a client with default headers and explicit retry behavior.
      *
-     * <p>By default the client transparently retries HTTP 429 responses
-     * (up to 3 retries, honoring {@code Retry-After}); pass
-     * {@link RetryConfig#DISABLED} to surface 429s immediately, or a custom
+     * <p>By default the client transparently retries HTTP 429 responses,
+     * and HTTP 503 responses whose {@code Retry-After} is at most 30
+     * seconds (up to 3 retries, honoring {@code Retry-After}); pass
+     * {@link RetryConfig#DISABLED} to surface them immediately, or a custom
      * {@link RetryConfig} to tune the retry count and backoff.</p>
      *
      * @param baseUrl        the datalathe engine base URL
      * @param defaultHeaders headers to apply to every outbound request;
      *                       pass an empty map for none
-     * @param retryConfig    429 retry behavior; see {@link RetryConfig}
+     * @param retryConfig    429 and 503 retry behavior; see {@link RetryConfig}
      */
     public DatalatheClient(String baseUrl, Map<String, String> defaultHeaders, RetryConfig retryConfig) {
+        this(baseUrl, defaultHeaders, retryConfig, DEFAULT_CATALOG_TIMEOUT);
+    }
+
+    /**
+     * Constructs a client with an explicit read timeout for catalog calls.
+     *
+     * @param baseUrl        the datalathe engine base URL (e.g. {@code http://host:3000})
+     * @param defaultHeaders headers to send on every request (may be empty, must not be null)
+     * @param retryConfig    429 and 503 retry behavior; see {@link RetryConfig}
+     * @param catalogTimeout read timeout for catalog calls; see
+     *                       {@link #DEFAULT_CATALOG_TIMEOUT}. {@code null}, zero, or
+     *                       negative leaves them on the five-minute read timeout
+     *                       with no retry.
+     */
+    public DatalatheClient(String baseUrl, Map<String, String> defaultHeaders, RetryConfig retryConfig,
+            Duration catalogTimeout) {
+        this(baseUrl, defaultHeaders, retryConfig, catalogTimeout, null);
+    }
+
+    /**
+     * Constructs a client that keeps its connections in the given pool.
+     *
+     * <p>Use this to share one pool between clients, or to keep idle
+     * connections longer than the default 30 seconds. Keep the pool's
+     * keep-alive below the idle timeout of every load balancer or proxy
+     * between this client and the engine; see
+     * <a href="https://github.com/DataLathe/datalathe-client-java#connections-and-proxies">Connections
+     * and proxies</a>.</p>
+     *
+     * @param baseUrl        the datalathe engine base URL (e.g. {@code http://host:3000})
+     * @param defaultHeaders headers to send on every request (may be empty, must not be null)
+     * @param retryConfig    429 and 503 retry behavior; see {@link RetryConfig}
+     * @param catalogTimeout read timeout for catalog calls; see
+     *                       {@link #DatalatheClient(String, Map, RetryConfig, Duration)}
+     * @param connectionPool the pool to use as is; {@code null} for the default
+     *                       pool of up to 64 idle connections, each kept for 30 seconds
+     */
+    public DatalatheClient(String baseUrl, Map<String, String> defaultHeaders, RetryConfig retryConfig,
+            Duration catalogTimeout, ConnectionPool connectionPool) {
         this.baseUrl = baseUrl;
         this.defaultHeaders = Map.copyOf(defaultHeaders);
 
         OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                .connectionPool(connectionPool != null ? connectionPool
+                        : new ConnectionPool(MAX_IDLE_CONNECTIONS, IDLE_CONNECTION_KEEP_ALIVE_SECONDS,
+                                TimeUnit.SECONDS))
                 .connectTimeout(30, TimeUnit.SECONDS)
                 .readTimeout(5, TimeUnit.MINUTES)
                 .writeTimeout(30, TimeUnit.SECONDS);
@@ -97,7 +177,77 @@ public class DatalatheClient {
             builder.addInterceptor(new RetryInterceptor(retryConfig));
         }
 
+        if (catalogTimeout != null && !catalogTimeout.isZero() && !catalogTimeout.isNegative()) {
+            builder.addInterceptor(new QuickCallInterceptor(catalogTimeout));
+        }
+
         this.client = builder.build();
+        this.objectMapper = new ObjectMapper()
+                .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    }
+
+    /**
+     * Copies {@code base} onto a different HTTP client. The copy keeps the base
+     * URL, default headers and JSON mapper; the HTTP client is what carries any
+     * per-request behavior such as a correlation ID. Subclasses use this from
+     * their {@link #copyWith} override.
+     */
+    protected DatalatheClient(DatalatheClient base, OkHttpClient client) {
+        this.baseUrl = base.baseUrl;
+        this.defaultHeaders = base.defaultHeaders;
+        this.client = client;
+        this.objectMapper = base.objectMapper;
+    }
+
+    /**
+     * Returns a client that sends {@code X-Correlation-ID: correlationId} on every
+     * request, so the engine tags all of its logs, the ingest jobs and the chips
+     * those requests create with it. The copy shares this client's connection
+     * pool and is cheap to create per request:
+     *
+     * <pre>{@code
+     * DatalatheClient c = client.withCorrelationId(MDC.get("CorrelationId"));
+     * }</pre>
+     *
+     * <p>Valid IDs match {@code [A-Za-z0-9._:-]{1,128}} (UUIDs pass). A null or
+     * blank ID returns this client unchanged; an invalid one logs a warning and
+     * also returns this client unchanged, and the engine generates an ID.
+     * Never throws.</p>
+     *
+     * <p>The copy is built by {@link #copyWith}, so a subclass that overrides
+     * it keeps its own behavior in the copy.</p>
+     */
+    public DatalatheClient withCorrelationId(String correlationId) {
+        if (correlationId == null || correlationId.isBlank()) {
+            return this;
+        }
+        if (!CORRELATION_ID_PATTERN.matcher(correlationId).matches()) {
+            logger.warn("Ignoring correlation ID that does not match {}; the engine will generate one",
+                    CORRELATION_ID_PATTERN.pattern());
+            return this;
+        }
+        OkHttpClient scoped = client.newBuilder()
+                .addInterceptor(chain -> chain.proceed(chain.request().newBuilder()
+                        .header(CORRELATION_ID_HEADER, correlationId)
+                        .build()))
+                .build();
+        return copyWith(scoped);
+    }
+
+    /**
+     * Builds the copy that {@link #withCorrelationId} returns. A subclass that
+     * overrides client methods overrides this too and returns an instance of
+     * itself through the protected copy constructor, otherwise the copy is a
+     * plain {@code DatalatheClient} and the overrides are lost on it.
+     *
+     * @param httpClient the HTTP client the copy sends requests with
+     */
+    protected DatalatheClient copyWith(OkHttpClient httpClient) {
+        return new DatalatheClient(this, httpClient);
+    }
+
+    OkHttpClient httpClient() {
+        return client;
     }
 
     /**
@@ -221,6 +371,28 @@ public class DatalatheClient {
      * @throws IllegalArgumentException if sourceType is not set on the source
      */
     public String createChip(ChipSource source, String chipId, Map<String, String> tags) throws IOException {
+        return createChip(source, chipId, tags, null);
+    }
+
+    /**
+     * Creates a chip and, when {@code series} is set, publishes it into that
+     * series. The engine needs a chip manager for a series publish.
+     *
+     * <p>A subclass that overrides the three-argument {@code createChip} to
+     * observe creates must override this method too: {@link
+     * com.datalathe.client.resolver.ChipResolver} calls it directly when a
+     * series is configured.</p>
+     *
+     * @param source The fully configured source
+     * @param chipId Optional chip ID to use
+     * @param tags   Optional tags to apply atomically with creation
+     * @param series Optional series to publish the chip into
+     * @return The chip ID
+     * @throws IOException              if the API call fails
+     * @throws IllegalArgumentException if sourceType is not set on the source
+     */
+    public String createChip(ChipSource source, String chipId, Map<String, String> tags,
+                             SeriesRef series) throws IOException {
         if (source.getSourceType() == null) {
             throw new IllegalArgumentException("sourceType must be set on the Source");
         }
@@ -231,6 +403,7 @@ public class DatalatheClient {
         request.setStorageConfig(source.getStorageConfig());
         request.setTags(tags);
         request.setFailIfEmpty(source.getFailIfEmpty());
+        request.setSeries(series);
         CreateChipResponse response = post("/lathe/stage/data", request, CreateChipResponse.class);
         if (response.getError() != null) {
             throw new IOException("Failed to stage data: " + response.getError());
@@ -506,6 +679,43 @@ public class DatalatheClient {
      */
     public IngestJobHandle createChipAsync(ChipSource source, String chipId, Map<String, String> tags)
             throws IOException {
+        return createChipAsync(source, chipId, tags, null);
+    }
+
+    /**
+     * Submits an asynchronous chip-creating ingest and, when {@code series} is
+     * set, publishes the chip into that series. With {@link SeriesRef#held},
+     * the chip stays out of the series until {@link #publishToSeries}.
+     *
+     * @param source The fully configured source
+     * @param chipId Optional chip ID to use
+     * @param tags   Optional tags to apply atomically with creation
+     * @param series Optional series to publish the chip into
+     * @return A handle with the job ID and the chip ID being created
+     * @throws IOException              if the API call fails
+     * @throws IllegalArgumentException if sourceType is not set on the source
+     */
+    public IngestJobHandle createChipAsync(ChipSource source, String chipId, Map<String, String> tags,
+                                           SeriesRef series) throws IOException {
+        return createChipAsync(source, chipId, tags, series, null);
+    }
+
+    /**
+     * Submits an asynchronous chip-creating ingest in the given queue lane.
+     * Use {@link IngestPriority#LOW} for background builds that nobody waits
+     * on, so builds a caller is waiting for run first.
+     *
+     * @param source   The fully configured source
+     * @param chipId   Optional chip ID to use
+     * @param tags     Optional tags to apply atomically with creation
+     * @param series   Optional series to publish the chip into
+     * @param priority Optional queue lane; {@code null} means normal
+     * @return A handle with the job ID and the chip ID being created
+     * @throws IOException              if the API call fails
+     * @throws IllegalArgumentException if sourceType is not set on the source
+     */
+    public IngestJobHandle createChipAsync(ChipSource source, String chipId, Map<String, String> tags,
+                                           SeriesRef series, IngestPriority priority) throws IOException {
         if (source.getSourceType() == null) {
             throw new IllegalArgumentException("sourceType must be set on the Source");
         }
@@ -516,8 +726,27 @@ public class DatalatheClient {
         request.setStorageConfig(source.getStorageConfig());
         request.setTags(tags);
         request.setFailIfEmpty(source.getFailIfEmpty());
+        request.setSeries(series);
+        request.setPriority(priority);
         request.setAsync(true);
         return post("/lathe/stage/data", request, IngestJobHandle.class);
+    }
+
+    /**
+     * Publishes a chip that was created with {@link SeriesRef#held} into its
+     * series. Safe to repeat: a chip that is already published returns the
+     * outcome {@code already_published}.
+     *
+     * @param chipId The held chip
+     * @return The series, the version, and the outcome
+     * @throws IOException if the API call fails, including a chip without a
+     *                     held version and a schema that the series refuses
+     */
+    public SeriesPublishResult publishToSeries(String chipId) throws IOException {
+        return post(
+                "/lathe/chips/" + URLEncoder.encode(chipId, StandardCharsets.UTF_8) + "/series/publish",
+                Map.of(),
+                SeriesPublishResult.class);
     }
 
     /**
@@ -528,7 +757,7 @@ public class DatalatheClient {
      * @throws IOException if the API call fails
      */
     public IngestJob getIngestJob(String jobId) throws IOException {
-        return get("/lathe/jobs/" + URLEncoder.encode(jobId, StandardCharsets.UTF_8), IngestJob.class);
+        return getQuick("/lathe/jobs/" + URLEncoder.encode(jobId, StandardCharsets.UTF_8), IngestJob.class);
     }
 
     /**
@@ -569,14 +798,18 @@ public class DatalatheClient {
     }
 
     /**
-     * Polls an asynchronous ingest job until it reaches a terminal state.
+     * Polls an asynchronous ingest job until it reaches a terminal state. A
+     * failed job that an engine can still continue ({@link IngestJob#getResumable})
+     * isn't terminal: the wait goes on until the job succeeds, fails for good,
+     * or the timeout elapses.
      *
      * @param jobId        The job ID returned by {@link #createChipAsync}
      * @param pollInterval How long to wait between status checks
      * @param timeout      Maximum total time to wait
      * @return The final job record when the job succeeds
-     * @throws IngestFailedException if the job ends {@code failed} or
-     *                               {@code cancelled}; carries the job's error
+     * @throws IngestFailedException if the job ends {@code failed} with no
+     *                               resume possible, or {@code cancelled};
+     *                               carries the job's error
      * @throws IOException           if polling fails or the timeout elapses
      * @throws InterruptedException  if the polling thread is interrupted
      */
@@ -589,7 +822,8 @@ public class DatalatheClient {
             if (status == IngestJobStatus.SUCCEEDED) {
                 return job;
             }
-            if (status != null && status.isTerminal()) {
+            boolean resumable = status == IngestJobStatus.FAILED && Boolean.TRUE.equals(job.getResumable());
+            if (status != null && status.isTerminal() && !resumable) {
                 throw new IngestFailedException(jobId, status, job.getError());
             }
             if (System.nanoTime() >= deadline) {
@@ -704,7 +938,7 @@ public class DatalatheClient {
      * @throws IOException for other API failures.
      */
     public SearchChipsResponse getChip(String chipId) throws IOException {
-        return get("/lathe/chips/" + URLEncoder.encode(chipId, StandardCharsets.UTF_8),
+        return getQuick("/lathe/chips/" + URLEncoder.encode(chipId, StandardCharsets.UTF_8),
                 SearchChipsResponse.class);
     }
 
@@ -712,7 +946,8 @@ public class DatalatheClient {
      * Gets a database connection by alias (password excluded).
      */
     public ConnectionInfo getConnection(String alias) throws IOException {
-        return get("/lathe/connections/" + URLEncoder.encode(alias, StandardCharsets.UTF_8), ConnectionInfo.class);
+        return getQuick("/lathe/connections/" + URLEncoder.encode(alias, StandardCharsets.UTF_8),
+                ConnectionInfo.class);
     }
 
     // --- License management ---
@@ -721,7 +956,7 @@ public class DatalatheClient {
      * Gets the current license status.
      */
     public LicenseStatus getLicense() throws IOException {
-        return get("/lathe/license", LicenseStatus.class);
+        return getQuick("/lathe/license", LicenseStatus.class);
     }
 
     /**
@@ -757,6 +992,23 @@ public class DatalatheClient {
      */
     public SearchChipsResponse searchChips(String tableName, String partitionValue,
             String tagKey, String tagValue) throws IOException {
+        return searchChips(tableName, partitionValue, tagKey, tagValue, null);
+    }
+
+    /**
+     * Searches for chips by table name, partition value, tag, and/or the
+     * correlation ID of the request that created them.
+     *
+     * @param tableName      Optional table name filter
+     * @param partitionValue Optional partition value filter
+     * @param tagKey         Tag key to filter by (requires tagValue)
+     * @param tagValue       Tag value to filter by (requires tagKey)
+     * @param correlationId  Optional correlation ID filter; see {@link #withCorrelationId}
+     * @return The search response containing matched chips, metadata, and tags
+     * @throws IOException if the API call fails
+     */
+    public SearchChipsResponse searchChips(String tableName, String partitionValue,
+            String tagKey, String tagValue, String correlationId) throws IOException {
         String tag = (tagKey != null && tagValue != null) ? tagKey + ":" + tagValue : null;
 
         StringBuilder url = new StringBuilder(baseUrl).append("/lathe/chips/search");
@@ -770,11 +1022,14 @@ public class DatalatheClient {
         if (tag != null) {
             params.add("tag=" + URLEncoder.encode(tag, StandardCharsets.UTF_8));
         }
+        if (correlationId != null) {
+            params.add("correlation_id=" + URLEncoder.encode(correlationId, StandardCharsets.UTF_8));
+        }
         if (!params.isEmpty()) {
             url.append("?").append(String.join("&", params));
         }
 
-        Request httpRequest = new Request.Builder()
+        Request httpRequest = QuickCallInterceptor.mark(new Request.Builder())
                 .url(url.toString())
                 .get()
                 .build();
@@ -794,7 +1049,9 @@ public class DatalatheClient {
      * Runs a single read-only SQL statement against the chips' raw catalogs
      * (engine 1.11+). Unlike report queries there is no view layer: the
      * statement sees every table inside the attached chips via
-     * {@code s_<sub_chip_id>.main.<table>}, including staging leftovers.
+     * {@code <sub_chip_id>.main.<table>} (hyphens become underscores; an id
+     * that doesn't start with a letter gets an {@code s_} prefix), including
+     * staging leftovers.
      * Results are truncated at the engine's {@code max_result_rows} cap
      * ({@code truncated} flag).
      *
@@ -819,7 +1076,7 @@ public class DatalatheClient {
         Map<String, Object> body = new HashMap<>();
         body.put("tags", tags);
 
-        Request httpRequest = new Request.Builder()
+        Request httpRequest = QuickCallInterceptor.mark(new Request.Builder())
                 .url(baseUrl + "/lathe/chips/" + URLEncoder.encode(chipId, StandardCharsets.UTF_8) + "/tags")
                 .post(RequestBody.create(objectMapper.writeValueAsString(body), JSON))
                 .build();
@@ -1267,7 +1524,15 @@ public class DatalatheClient {
     // --- HTTP helpers ---
 
     private <T> T get(String path, Class<T> responseType) throws IOException {
-        Request httpRequest = new Request.Builder()
+        return get(new Request.Builder(), path, responseType);
+    }
+
+    private <T> T getQuick(String path, Class<T> responseType) throws IOException {
+        return get(QuickCallInterceptor.mark(new Request.Builder()), path, responseType);
+    }
+
+    private <T> T get(Request.Builder builder, String path, Class<T> responseType) throws IOException {
+        Request httpRequest = builder
                 .url(baseUrl + path)
                 .get()
                 .build();

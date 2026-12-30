@@ -24,7 +24,7 @@ The library is published to [Maven Central](https://central.sonatype.com/artifac
 <dependency>
     <groupId>com.datalathe</groupId>
     <artifactId>datalathe-client</artifactId>
-    <version>1.11.0</version>
+    <version>1.22.0</version>
 </dependency>
 ```
 
@@ -153,7 +153,8 @@ client.generateReport(chips.allChipIds(), List.of("SELECT month, sum(total) FROM
 
 `ResolvedChips` splits the results into `unpartitionedChipIds()` and
 `partitionedChipIds()`; `allChipIds()` concatenates both and `size()` returns
-the total count.
+the total count. `stats()` reports what the call did; see
+[Resolve statistics](#resolve-statistics).
 
 Resolution is incremental: the first run for a 13-month trend report creates all
 chips, subsequent runs find them via search and create nothing, and when the
@@ -172,6 +173,52 @@ that key. Other API errors log one WARN line (table, partition, error code,
 server message) without a stack trace; only transport-level or unexpected
 failures log ERROR with the full stack.
 
+A runtime exception thrown by your `ChipFactory.buildSource` (or by the create
+call itself) is logged at ERROR with the table and partition, then rethrown
+wrapped in an `IllegalStateException` whose message names them, so the
+`CompletionException` that escapes `resolveForTables` identifies the offending
+table. It fails the whole resolve, since a factory that cannot build a source
+is a configuration bug rather than a transient engine condition. At DEBUG the
+resolver also logs each built source (source type, database, table, partition
+config, file or S3 path, source chip ids); the SQL itself is logged only at
+TRACE.
+
+#### Publishing chips into a series
+
+A series is a named collection that holds the current chip for each table and
+partition. When the resolver publishes each tenant's chips into a series, a
+report can read the tenant's whole data set with one reference,
+`series:1234@latest`, and the TUI can browse the series without chip IDs.
+
+```java
+import com.datalathe.client.resolver.SeriesNamer;
+
+ChipResolver resolver = new ChipResolver(client)
+    .withSeries(SeriesNamer.tagValue("tenant"));
+```
+
+`withSeries` returns a resolver that shares the original's executor and
+in-flight creates. `SeriesNamer.tagValue("tenant")` names the series after the
+value of the `tenant` tag and leaves chips with any other tag key out. Pass
+your own `SeriesNamer` to build a different ID.
+
+- Requires engine 1.24.0 or later with a chip manager.
+- A series ID has 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`,
+  and `-`. An ID outside those rules leaves the chip out of any series and
+  logs a warning. It never fails the create.
+- Each partition of a table must be its own chip partition. Two chips with the
+  same table and partition value in one series replace each other.
+- For several unpartitioned chips of one table, such as one chip per date,
+  call `createChip` with `SeriesRef.of(id, partition)`. The partition names
+  the chip's slot, and the chip itself stays unpartitioned.
+- To check a chip before it joins a series, create it with
+  `SeriesRef.held(id)`, then call `client.publishToSeries(chipId)` when the
+  check passes, or delete the chip when it fails. A deleted held chip leaves
+  the series as it was.
+- A subclass of `DatalatheClient` that overrides
+  `createChip(ChipSource, String, Map)` must also override the four-argument
+  overload, which the resolver calls when a series is set.
+
 #### Freshness tags
 
 Chips are snapshots of their source, so by default the resolver serves a found
@@ -180,10 +227,11 @@ chip forever. A factory can opt a table into staleness tracking by overriding
 staleness dimension as its own entry (e.g. a schema version, a load-generation
 date) and change the value when chips staged under the old value must be
 rebuilt. The resolver stamps those tags on every chip it creates for the table
-(atomically with creation, alongside the tenant tag) and, on each resolve,
-deletes any existing chip whose tags are missing an entry or hold a different
-value — the replacement is created in the same pass, so callers never see the
-eviction, and a freshly created chip can never be immediately stale.
+(atomically with creation, alongside the tenant tag). On each resolve, a chip
+whose tags are missing an entry or hold a different value is stale: the
+resolver creates its replacement and deletes the stale chip after that create
+succeeds. Because new chips carry the current values, a freshly created chip
+is never stale at once.
 
 The partition-aware overload `freshnessTags(String table, String
 partitionValue)` is called once per table/partition pair for partitioned
@@ -216,10 +264,257 @@ ChipFactory factory = new ChipFactory() {
 Both methods are called on every resolve, so return precomputed values —
 don't query a database or compute anything expensive there. Dynamic values
 (e.g. the current load generation's max date) belong in the factory's
-constructor, computed once per request. Two caveats: a chip for the table
-created by any other writer without these tags is treated as stale and
-deleted, and eviction is at-least-once — a concurrent resolver may briefly
-see a chip disappear mid-report and self-heal on its next resolve.
+constructor, computed once per request. A chip for the table that any other
+writer created without these tags is treated as stale and replaced.
+
+##### How a stale chip is replaced
+
+The resolver keeps a stale chip until its replacement exists:
+
+- **The create comes first.** A resolve that finds a stale chip starts the
+  create for that table and partition, or joins the create in flight. The
+  resolver deletes the stale chip after the create succeeds.
+- **A failed create leaves the stale chip in place.** The resolver sends no
+  delete, and the next resolve tries the create again.
+- **A stale chip next to a fresh one is deleted when a resolve sees it.** This
+  removes a chip that an earlier delete missed, for example when a server
+  stopped between the create and the delete.
+- **An empty source counts as a replacement.** When the create reports that
+  the source has no rows, the resolver deletes the stale chip and returns no
+  chip for the table.
+- **A chip listed for several partitions** is deleted after the last of those
+  partitions has its replacement.
+
+A report that already holds a stale chip's ID can fail when the delete lands,
+so handle a missing chip in the report call.
+
+One resolver, including its `withCorrelationId` and `withSeries` views, runs
+one delete per chip at a time, and no resolve returns a chip that the resolver
+has deleted or is deleting. Two resolver instances, such as two app servers,
+can still delete the same chip at once, and the engine can answer the losing
+delete with a `500`. When a delete fails with anything other than a `404`, the
+resolver looks the chip up, and looks again after 50, 100, 200, and 400 ms
+while the chip is still listed or the lookup fails. A chip that the last
+lookup still lists, or can't check, stays next to its replacement, and a later
+resolve deletes it.
+
+##### Returning a stale chip while its replacement builds
+
+By default a resolve waits for the replacement and never returns a stale chip.
+When the create fails, the resolve returns no chip for the table.
+
+To return the stale chip instead, override `staleWaitMillis(String table,
+String partitionValue)`. The resolve waits up to that many milliseconds for
+the replacement. When the replacement isn't ready in time, or its create
+failed, the resolve returns the stale chip. The create keeps running, and a
+later resolve returns the new chip.
+
+```java
+@Override
+public long staleWaitMillis(String table, String partitionValue) {
+    // Rows that were deleted at the source must not be shown again.
+    return "uploaded_rows".equals(table) ? -1 : 3_000;
+}
+```
+
+Return a negative value for a table whose old rows must not be shown after the
+source changes. `ResolveStats.chipsStale()` counts the stale chips that a
+resolve returned.
+
+#### Shared chip search
+
+Resolves on one resolver that overlap in time and use the same tag key and
+value share one chip search. An app that renders several report elements at
+once, each with its own resolve, sends one search for the page instead of one
+per element. You don't configure anything, and the views that
+`withCorrelationId` and `withSeries` return share searches with the resolver
+they came from.
+
+A resolve joins a search that is in flight only when this resolver has not
+created or evicted a chip for the tag since that search started. Otherwise it
+sends a new search. The resolver keeps no search result after the search
+returns, so a resolve that starts later sends its own search.
+
+The following rules keep a shared search from changing what a resolve returns:
+
+- A resolve always sees the chips that this resolver created. The resolver
+  keeps a finished create until a search lists the chip and no resolve still
+  holds a search that started before the create finished.
+- A resolve doesn't return a chip that this resolver deleted or is deleting,
+  even when its search still lists the chip. The resolve checks each chip
+  when it reaches the chip in the search result, so a delete that starts or
+  finishes after the search returned is covered. The same check applies to a
+  chip that the resolve takes from a finished create, and a finished create
+  whose chip is now stale is not reused.
+- When a shared search fails, each resolve that joined it sends one search of
+  its own. Only the resolve that sent the failed search gets the error.
+- A chip that another server registers is visible to the next search, as
+  before. The result a resolve acts on is at most one search round trip old,
+  which is the same bound as a search of its own. The difference is the
+  window between the start of a search and the start of a resolve that joins
+  it: the resolve can miss a chip that another server registered in that
+  window, and can get a chip that another server deleted in it.
+
+A shared search carries the correlation ID of the resolve that sent it.
+
+#### Resolve statistics
+
+`ResolvedChips.stats()` returns a `ResolveStats` for the call that produced
+the chips, including calls on a `withCorrelationId` or `withSeries` view:
+
+```java
+ResolvedChips chips = resolver.withCorrelationId(runId)
+    .resolveForTables(tables, partitionValues, "tenant", "42", factory);
+
+ResolveStats stats = chips.stats();
+log.info("resolve found={} created={} awaited={} evicted={} stale={} searchMs={} createMs={} waitMs={} totalMs={}",
+    stats.chipsFound(), stats.chipsCreated(), stats.chipsAwaited(), stats.chipsEvicted(),
+    stats.chipsStale(), stats.searchMillis(), stats.createMillis(), stats.waitMillis(), stats.totalMillis());
+```
+
+The following table describes each value:
+
+| Method | Value |
+|---|---|
+| `chipsFound()` | Chips that the search found. |
+| `chipsCreated()` | Chips that this call created. A create that returned no chip isn't counted. |
+| `chipsAwaited()` | Chips that this call took from a create that another call started, whether that create was still running or had finished. |
+| `chipsEvicted()` | Stale chips that this call deleted, or found already deleted, after their replacements existed: chips next to a fresh chip in the search result, and chips replaced by creates that this call started and waited for. A call that waited while another call deleted a chip doesn't count that chip. |
+| `chipsStale()` | Stale chips that this call returned because the replacement wasn't ready within `staleWaitMillis`, or its create failed. |
+| `searchShared()` | `true` when this call used a search that another call sent. |
+| `searchMillis()` | Time this call waited for the chip search, its own or a shared one. |
+| `createMillis()` | Time spent in the creates that this call started, summed over the creates. Creates run in parallel, so the sum can exceed `totalMillis()`. |
+| `waitMillis()` | Wall-clock time this call waited for creates and evictions that other calls started. |
+| `totalMillis()` | Wall-clock time of the resolve, after table extraction. |
+
+A `ResolvedChips` that you build with its public constructor returns
+`ResolveStats.NONE`, which holds zeros.
+
+#### Additional tags at create
+
+To put tags of your own on the chips the resolver creates, override
+`additionalTags(String table, String partitionValue)` on your `ChipFactory`.
+The resolver sends them in the create request with the tenant tag and any
+freshness tags, so no follow-up `addChipTags` call is needed:
+
+```java
+ChipFactory factory = new ChipFactory() {
+    // isPartitioned / buildSource as above...
+
+    @Override
+    public Map<String, String> additionalTags(String table, String partitionValue) {
+        return Map.of("region", region);
+    }
+};
+```
+
+- The resolver never compares additional tags. A chip whose additional tags
+  are missing or different stays in use. To rebuild a chip when a value
+  changes, use a freshness tag.
+- The tags apply at create only. A chip that a search finds keeps the tags it
+  has, so chips that predate the override need a one-time `addChipTags` call
+  if you want the tags on them.
+- When concurrent resolves share one create, the chip carries the tags of the
+  resolve that started the create.
+- A key that equals the tenant tag key or one of the chip's freshness tag keys
+  fails the resolve with an `IllegalArgumentException`.
+- The method runs on every resolve, once per table or table and partition
+  pair, so return precomputed values.
+
+### Correlation IDs
+
+Tag requests so the engine's logs, ingest jobs and chips can be traced back to
+your own request:
+
+```java
+DatalatheClient scoped = client.withCorrelationId(MDC.get("CorrelationId"));
+scoped.createChipAsync(source, chipId, tags);
+resolver.withCorrelationId(MDC.get("CorrelationId"))
+    .resolveForTables(tables, partitionValues, "tenant", "42", factory);
+```
+
+`withCorrelationId` returns a lightweight copy that shares the connection pool,
+so create one per request. Read the ID on the thread that has it (your MDC is
+empty on executor threads) and pass the copy along. Valid IDs match
+`[A-Za-z0-9._:-]{1,128}`; a null, blank or invalid ID leaves requests untagged
+and never throws. `IngestJob.getCorrelationId()` and chip metadata return the
+stored ID, and the five-argument `searchChips` filters chips by it.
+
+A failed ingest job isn't always finished. `IngestJob.getResumable()` is true
+while an engine can still continue the job, and `getHandedBack()` is true for a
+job that waits for another engine to take it. `getErrorCode()` says why a job
+failed, and `getResumeAttempts()` counts its automatic resumes. All four are
+null on an engine that doesn't send them. `waitForIngest` keeps waiting on a
+failed job while it's resumable.
+
+Pass `IngestPriority.LOW` to the five-argument `createChipAsync` for background
+builds that nobody waits on. The engine starts a low job only when no normal job
+is queued, so builds a caller waits for go first. `null` and the four-argument
+overload mean normal. Engines before 2.2.0 ignore the priority.
+
+```java
+client.createChipAsync(source, chipId, tags, null, IngestPriority.LOW);
+```
+
+`ChipResolver.withCorrelationId` returns a view on the same resolver: it
+shares the executor, the in-flight creates, the in-flight chip searches and
+the empty-source cache, so concurrent requests still stage each chip once. Don't build a second
+`ChipResolver` per request for this; separate resolvers don't see each
+other's in-flight creates. When two requests race for the same chip, the
+chip carries the ID of the request that started the create, and
+`searchChips` by the other ID won't list it. A shared chip search carries the
+ID of the request that sent it.
+
+A subclass of `DatalatheClient` that overrides request methods must also
+override `copyWith(OkHttpClient)` and return itself through the protected
+copy constructor, or the copy `withCorrelationId` returns is a plain
+`DatalatheClient` without the overrides.
+
+### Connections and proxies
+
+The client pools HTTP connections. It keeps up to 64 idle connections and evicts
+an idle one after 30 seconds, so a burst of up to 64 concurrent requests reuses
+the connections of a burst that ended less than 30 seconds earlier. After a
+longer pause, each request opens a new connection.
+
+That number is deliberately below the idle timeout of anything likely to sit
+between you and the engine. A load balancer closes an idle connection on its own
+schedule without telling the client, so a pooled connection that outlives the
+proxy's idle timeout is dead while still looking reusable. The next request
+written to it blocks until the read timeout expires — five minutes of apparent
+hang, with nothing arriving at the engine and nothing in its log. OkHttp's own
+default keep-alive is five minutes, which collides exactly with a common load
+balancer setting.
+
+If you terminate the engine behind a proxy with an idle timeout below 30
+seconds, raise the proxy rather than the client.
+
+To keep connections across longer pauses, or to share one pool between clients,
+pass your own `ConnectionPool` to the constructor. Set its keep-alive below the
+idle timeout of every load balancer or proxy between the client and the engine.
+The client uses the pool as is:
+
+```java
+// Proxy idle timeout is 300 seconds; evict at 240.
+ConnectionPool pool = new ConnectionPool(64, 240, TimeUnit.SECONDS);
+DatalatheClient client = new DatalatheClient(
+    baseUrl, Collections.emptyMap(), RetryConfig.DEFAULT,
+    DatalatheClient.DEFAULT_CATALOG_TIMEOUT, pool);
+```
+
+### Catalog call timeout
+
+Chip search, chip lookup, ingest job status, connection and license status, and tag writes have a
+5-second read timeout. The engine answers them in milliseconds, so a call with no response in that
+time is sent once more. A second timeout throws `SocketTimeoutException`. Stagings, reports, chip
+queries, deletes, and AI requests keep the 5-minute read timeout and aren't repeated.
+
+To change the timeout, pass it to the constructor. `null` turns the short timeout and the retry off:
+
+```java
+DatalatheClient client = new DatalatheClient(
+    baseUrl, Collections.emptyMap(), RetryConfig.DEFAULT, Duration.ofSeconds(10));
+```
 
 ### Raw chip queries
 

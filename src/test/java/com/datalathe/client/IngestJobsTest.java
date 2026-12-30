@@ -9,6 +9,7 @@ import com.datalathe.client.types.ChipSource;
 import com.datalathe.client.types.IngestJob;
 import com.datalathe.client.types.IngestJobHandle;
 import com.datalathe.client.types.IngestJobStatus;
+import com.datalathe.client.types.IngestPriority;
 import com.datalathe.client.types.SourceType;
 import java.io.IOException;
 import java.time.Duration;
@@ -75,6 +76,57 @@ class IngestJobsTest {
     }
 
     @Test
+    void createChipAsyncSendsALowPriority() throws Exception {
+        enqueueJson(202, "{\"job_id\":\"job-1\",\"chip_id\":\"chip-1\"}");
+        ChipSource source = ChipSource.builder()
+                .sourceType(SourceType.MYSQL)
+                .databaseName("test_db")
+                .query("SELECT * FROM users")
+                .build();
+
+        client.createChipAsync(source, null, null, null, IngestPriority.LOW);
+
+        assertTrue(server.takeRequest().getBody().readUtf8().contains("\"priority\":\"low\""));
+    }
+
+    @Test
+    void createChipAsyncLeavesOutAnUnsetPriority() throws Exception {
+        enqueueJson(202, "{\"job_id\":\"job-1\",\"chip_id\":\"chip-1\"}");
+        ChipSource source = ChipSource.builder()
+                .sourceType(SourceType.MYSQL)
+                .databaseName("test_db")
+                .query("SELECT * FROM users")
+                .build();
+
+        client.createChipAsync(source, null, null, null);
+
+        assertTrue(!server.takeRequest().getBody().readUtf8().contains("priority"));
+    }
+
+    @Test
+    void createChipAsyncSendsAHeldSeriesAndPublishesIt() throws Exception {
+        enqueueJson(202, "{\"job_id\":\"job-1\",\"chip_id\":\"chip-1\"}");
+        enqueueJson(200, "{\"series_id\":\"1234\",\"version\":7,\"outcome\":\"published\"}");
+
+        ChipSource source = ChipSource.builder()
+                .sourceType(SourceType.MYSQL)
+                .databaseName("test_db")
+                .tableName("users")
+                .query("SELECT * FROM users")
+                .build();
+        client.createChipAsync(source, null, null, com.datalathe.client.types.SeriesRef.held("1234"));
+        com.datalathe.client.types.SeriesPublishResult result = client.publishToSeries("chip-1");
+
+        String create = server.takeRequest().getBody().readUtf8();
+        assertTrue(create.contains("\"series\":{\"id\":\"1234\",\"hold\":true}"));
+        RecordedRequest publish = server.takeRequest();
+        assertEquals("/lathe/chips/chip-1/series/publish", publish.getPath());
+        assertEquals("POST", publish.getMethod());
+        assertEquals("published", result.getOutcome());
+        assertEquals(7L, result.getVersion());
+    }
+
+    @Test
     void createChipAsyncRejectsSourceWithoutSourceType() {
         ChipSource source = ChipSource.builder().tableName("users").build();
         assertThrows(IllegalArgumentException.class, () -> client.createChipAsync(source));
@@ -106,6 +158,32 @@ class IngestJobsTest {
         assertNull(job.getError());
         assertEquals(Long.valueOf(1700000000L), job.getCreatedAt());
         assertEquals(Long.valueOf(1700000100L), job.getUpdatedAt());
+    }
+
+    @Test
+    void getIngestJobParsesRecoveryFields() throws Exception {
+        enqueueJson(200, "{\"job_id\":\"job-1\",\"chip_id\":\"chip-1\",\"status\":\"failed\","
+                + "\"error\":\"engine heartbeat lost\",\"error_code\":\"HEARTBEAT_LOST\","
+                + "\"resumable\":true,\"resume_attempts\":2,\"handed_back\":false}");
+
+        IngestJob job = client.getIngestJob("job-1");
+
+        assertEquals("HEARTBEAT_LOST", job.getErrorCode());
+        assertEquals(Boolean.TRUE, job.getResumable());
+        assertEquals(Integer.valueOf(2), job.getResumeAttempts());
+        assertEquals(Boolean.FALSE, job.getHandedBack());
+    }
+
+    @Test
+    void recoveryFieldsAreNullWhenTheEngineSendsNone() throws Exception {
+        enqueueJson(200, jobBody("failed", "boom"));
+
+        IngestJob job = client.getIngestJob("job-1");
+
+        assertNull(job.getErrorCode());
+        assertNull(job.getResumable());
+        assertNull(job.getResumeAttempts());
+        assertNull(job.getHandedBack());
     }
 
     @Test
@@ -174,6 +252,46 @@ class IngestJobsTest {
         assertEquals(IngestJobStatus.FAILED, e.getStatus());
         assertEquals("source connection lost", e.getJobError());
         assertTrue(e.getMessage().contains("source connection lost"));
+    }
+
+    private static String resumableFailure(boolean resumable) {
+        return "{\"job_id\":\"job-1\",\"chip_id\":\"chip-1\",\"status\":\"failed\","
+                + "\"error\":\"engine heartbeat lost\",\"error_code\":\"HEARTBEAT_LOST\","
+                + "\"resumable\":" + resumable + "}";
+    }
+
+    @Test
+    void waitForIngestKeepsWaitingOnAFailedJobThatCanResume() throws Exception {
+        enqueueJson(200, resumableFailure(true));
+        enqueueJson(200, jobBody("running", null));
+        enqueueJson(200, jobBody("succeeded", null));
+
+        IngestJob job = client.waitForIngest("job-1", Duration.ofMillis(10), Duration.ofSeconds(5));
+
+        assertEquals(IngestJobStatus.SUCCEEDED, job.getStatus());
+        assertEquals(3, server.getRequestCount());
+    }
+
+    @Test
+    void waitForIngestThrowsOnceAResumableJobCanNoLongerResume() {
+        enqueueJson(200, resumableFailure(true));
+        enqueueJson(200, resumableFailure(false));
+
+        IngestFailedException e = assertThrows(IngestFailedException.class,
+                () -> client.waitForIngest("job-1", Duration.ofMillis(10), Duration.ofSeconds(5)));
+
+        assertEquals("engine heartbeat lost", e.getJobError());
+        assertEquals(2, server.getRequestCount());
+    }
+
+    @Test
+    void waitForIngestTimesOutOnAResumableJobNoEngineTakes() {
+        enqueueJson(200, resumableFailure(true));
+
+        IOException e = assertThrows(IOException.class,
+                () -> client.waitForIngest("job-1", Duration.ofMillis(10), Duration.ZERO));
+
+        assertTrue(e.getMessage().contains("Timed out waiting for ingest job job-1"));
     }
 
     @Test
