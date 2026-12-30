@@ -519,17 +519,19 @@ DatalatheClient client = new DatalatheClient(
 ### Raw chip queries
 
 `queryChips` runs a single read-only SQL statement against the chips' raw
-catalogs (engine 1.11+). Unlike report queries there is no view layer: the
-statement sees every table inside the attached chips via
-`s_<sub_chip_id>.main.<table>`, including staging leftovers. Results are
-truncated at the engine's `max_result_rows` cap (`isTruncated()` flag).
+catalogs (engine 1.11+). Unlike report queries, there is no view layer: the
+statement sees every table inside the attached chips as
+`<sub_chip_id>.main.<table>`, including staging leftovers. In the catalog name,
+hyphens become underscores, and an ID that doesn't start with a letter gets an
+`s_` prefix. Results are truncated at the engine's `max_result_rows` cap, and
+`isTruncated()` reports whether that happened.
 
 ```java
 import com.datalathe.client.types.ChipQueryResult;
 
 ChipQueryResult result = client.queryChips(
     List.of("chip-abc"),
-    "SELECT COUNT(*) AS n FROM s_chip_abc.main.loans");
+    "SELECT COUNT(*) AS n FROM chip_abc.main.loans");
 result.getColumns().forEach(c -> System.out.println(c.getName() + " " + c.getDataType()));
 System.out.println(result.getRows());
 System.out.println(result.isTruncated());
@@ -566,18 +568,25 @@ whose source returns no rows fails with the `EMPTY_SOURCE` error code instead
 of registering an empty chip. The flag is serialized as `fail_if_empty` only
 when set, so requests against older engines are unchanged.
 
-### Client Configuration
+### Retries
 
-When the engine sheds load it returns HTTP 429 with a `Retry-After` header,
-having done no work on the request, so the client transparently retries 429
-responses for every method (up to 3 retries after the initial call by default, honoring
-`Retry-After`, with exponential backoff when the header is absent). Network
-errors are never retried. If retries are exhausted, the final 429 surfaces as
-a normal `DatalatheApiException`.
+The client retries these responses for every method, because the engine sends
+them before it does any work on the request:
+
+- HTTP 429, which the engine returns when it is at a concurrency limit.
+- HTTP 503 with a `Retry-After` header of 30 seconds or less, which the engine
+  returns while it shuts down during a deploy.
+
+By default, the client retries up to 3 times after the initial call. It waits
+for the time in `Retry-After`, or uses exponential backoff when a 429 has no
+usable header. When the retries run out, the last response surfaces as a
+`DatalatheApiException`. Any other 503 surfaces at once.
+
+Timeouts have a separate rule: see [Catalog call timeout](#catalog-call-timeout).
 
 Retry behavior is set through the three-argument constructor
 `DatalatheClient(String baseUrl, Map<String, String> defaultHeaders, RetryConfig retryConfig)`.
-Pass `RetryConfig.DISABLED` to surface 429s immediately, or tune the retry
+Pass `RetryConfig.DISABLED` to surface these responses immediately, or tune the retry
 count and backoff with the builder:
 
 ```java
