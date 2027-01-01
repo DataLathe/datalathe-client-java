@@ -22,6 +22,7 @@ import okhttp3.Call;
 import okhttp3.ConnectionPool;
 import okhttp3.EventListener;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -166,7 +167,7 @@ class ConnectionPoolTest {
     private static DatalatheClient countingConnects(DatalatheClient base, AtomicInteger connects) {
         return base.copyWith(base.httpClient().newBuilder().eventListener(new EventListener() {
             @Override
-            public void connectStart(Call call, InetSocketAddress address, Proxy proxy) {
+            public void connectEnd(Call call, InetSocketAddress address, Proxy proxy, Protocol protocol) {
                 connects.incrementAndGet();
             }
         }).build());
